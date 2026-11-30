@@ -686,6 +686,7 @@ athena_recalctimings(svga_t *svga)
         }
         svga->packed_chain4 = !!(athena->aux[0x01] & 0x01);
         svga->fb_only       = 0;
+        svga->hoverride     = 0;
         if (athena->aux[0x0d] & 0x40)
             svga->interlace = 1;
     } else {
@@ -715,6 +716,12 @@ athena_recalctimings(svga_t *svga)
            end of the display, which still shows the full width. */
         if (svga->hblankstart <= svga->crtc[1])
             svga->hblankstart = svga->crtc[1] + 1;
+        /* The same delay keeps the blank end off the first character of
+           the next line: MGA8.DRV's 640x480 ends blanking at 0 on a
+           108-character line and the real card still shows all 640
+           pixels from the left edge, where svga's blank arithmetic would
+           drop the first character. Show the full display width. */
+        svga->hoverride = 1;
         /* Offset and start address count 16-pixel units (SXCI programs
            an offset of 40 for a 640-pixel line); svga adds rowoffset x 8
            bytes per line and starts at memaddr_latch x 4 bytes. */
