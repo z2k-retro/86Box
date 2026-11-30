@@ -2348,7 +2348,10 @@ athena_vramwin_addr(const athena_t *athena, uint32_t off)
    the VD bus but the strap resistors, so the read returns the straps and
    leaves them in the same latch DST0/DST1 read back. The Windows driver
    relies on this: it reads at F80000 before reading DST0/DST1, so it finds
-   the straps again even after the engine has run (Windows restart). */
+   the straps again even after the engine has run (Windows restart).
+   Measured (553-03 Rev A, MGA24.DRV traced through VFIO): reads at
+   F80000+0 return 046C09D9, and DST0/DST1 then read the straps on the
+   second Windows start as on the first. */
 static uint32_t
 athena_vramwin_read32(athena_t *athena, uint32_t off)
 {
@@ -2489,7 +2492,9 @@ athena_win_write_common(athena_t *athena, uint32_t off, uint32_t val, int size)
             athena->adrgen_state = 0;
             /* While an ILOAD waits for host data, the chip takes writes to
                the drawing registers (1C00-1CFF) as that data: MGA24.DRV
-               loads its 32x32 masks with pseudo-DMA off through 1C00-1C7C. */
+               loads its 32x32 masks with pseudo-DMA off through 1C00-1C7C
+               (seen in a VFIO trace of the real card, where the screen
+               stays intact although DWGCTL would get FF0FF0FF). */
             if (athena->busy && (athena->busy_op == OPC_ILOAD) && (off < 0x1d00))
                 athena_iload_data(athena, athena->acc_val);
             else
