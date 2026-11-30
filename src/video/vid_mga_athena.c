@@ -82,6 +82,8 @@
  *
  *          Copyright 2026 Z2k Retro.
  */
+/* Fork builds: keep the diagnostic log selectable for testers. */
+#define ENABLE_MGA_ATHENA_LOG 1
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
