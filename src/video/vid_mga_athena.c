@@ -722,11 +722,14 @@ athena_recalctimings(svga_t *svga)
            pixels from the left edge, where svga's blank arithmetic would
            drop the first character. Show the full display width. */
         svga->hoverride = 1;
-        /* Offset and start address count 16-pixel units (SXCI programs
-           an offset of 40 for a 640-pixel line); svga adds rowoffset x 8
+        /* The offset counts 16-pixel units (SXCI programs 40 for a
+           640-pixel line) and the start address 8-pixel units, half the
+           offset unit as on VGA: the real card panned to the bottom right
+           of a 1600x1200 desktop in 1024x768x8 reads start 151C8, which is
+           432 x 1600 + 576 bytes in 8-byte units. svga adds rowoffset x 8
            bytes per line and starts at memaddr_latch x 4 bytes. */
         svga->rowoffset      = svga->crtc[0x13] * 2 * bytes_pp;
-        svga->memaddr_latch  = (((athena->aux[0x0a] & 3) << 16) | (svga->crtc[0xc] << 8) | svga->crtc[0xd]) * 4 * bytes_pp;
+        svga->memaddr_latch  = (((athena->aux[0x0a] & 3) << 16) | (svga->crtc[0xc] << 8) | svga->crtc[0xd]) * 2 * bytes_pp;
         svga->packed_chain4  = 1;
         svga->fb_only        = 1;
 
