@@ -463,6 +463,8 @@ athena_hard_reset(athena_t *athena)
     athena->intsts    = 0;
 
     memset(&athena->dw, 0, sizeof(athena->dw));
+    /* Solid until software loads a pattern (TRAP always applies SRC0-3). */
+    memset(athena->dw.src, 0xff, sizeof(athena->dw.src));
     athena->dw.mctlwtst  = 0xffffffff;
     athena->dw.dst_valid = 0;
 
@@ -1386,7 +1388,12 @@ athena_draw_trap(athena_t *athena)
     int            atype  = dw->dwgctl & DWG_ATYPE_MASK;
     int            blockm = !!(dw->dwgctl & DWG_BLOCKM);
     int            transc = !!(dw->dwgctl & DWG_TRANSC);
-    int            patt   = !!(dw->dwgctl & DWG_PATTERN);
+    /* TRAP always applies the 8x8 mono pattern in SRC0-3: FCOL where it is
+       1, BCOL (or nothing with TRANSC) where it is 0. The Windows drivers
+       keep SRC all ones for solid fills and load a dither pattern for
+       colours between palette entries, e.g. the FFFFFE inactive title of
+       MGA8.DRV as white with a few FB pixels (traced on the real card). */
+    int            patt   = 1;
     int            tsel   = (dw->dwgctl >> DWG_TRANS_SHIFT) & 0xf;
     int            lines  = dw->len & 0xffff;
     int            down   = !(dw->sgn & 4);
