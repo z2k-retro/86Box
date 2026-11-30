@@ -19,10 +19,10 @@
  *            - the PCI configuration space (DEVID 0D10102Bh) with the
  *              relocatable TERMBASE and ROMBASE apertures;
  *            - the 16 KB Power Graphic mode window (ISA map select
- *              AC000h-DC000h, or TERMBASE on PCI) holding the VRAM / pseudo-DMA window, the
- *              drawing engine and host registers, the memory-mapped VGA
- *              registers and the external device space (RAMDAC, DUBIC,
- *              VIWIC, clock generator);
+ *              AC000h-DC000h, or TERMBASE on PCI) holding the VRAM /
+ *              pseudo-DMA window, the drawing engine and host registers,
+ *              the memory-mapped VGA registers and the external device
+ *              space (RAMDAC, DUBIC, VIWIC, clock generator);
  *            - the drawing engine: LINE / AUTOLINE, TRAP (solid,
  *              patterned, raster op, Gouraud + Z with the ZTAG fast
  *              clear), BITBLT, ILOAD and IDUMP, fed directly or through
@@ -45,8 +45,22 @@
  *            - AR0 holds 18 bits: BITBLT / ILOAD / IDUMP match the line
  *              end on the low 18 bits of the source address, and ILOAD
  *              consumes host data as one source run from AR3 to AR0.
- *            - Power Graphic CRTC offset and start address count
- *              16-pixel units.
+ *            - the Power Graphic CRTC offset counts 16-pixel units.
+ *
+ *          Established with Matrox's Windows 3.1 (MGA8/16/24.DRV) and
+ *          Windows 95 (MGAPD.DRV 2.01) drivers, and checked against VRAM
+ *          captures and VFIO traces of the real card:
+ *            - VRAMPAGE answers at 1E04 as well as 1E00;
+ *            - TRAP always applies the 8x8 SRC0-3 pattern (dithered
+ *              brushes); a PATTERN BITBLT wraps an 8x8 brush;
+ *            - 24-bit packed ILOAD (HCPRS); BLTMOD bit 27 selects RGB
+ *              order for colour and the Windows bit order for mono;
+ *            - writes to 1C00-1CFF while an ILOAD waits are its data;
+ *            - a VRAM window read past the fitted memory returns the
+ *              board straps and loads them into the DST latch (the
+ *              driver re-reads its straps this way);
+ *            - the Power Graphic start address counts 8-pixel units, and
+ *              the display shows the full CRTC width.
  *
  *          Measured on real IS-ATHENA R2 PCI boards (553-03 Rev A and a
  *          revision 2 board), cold and with the SuperPack running:
@@ -148,28 +162,28 @@
 #define REG_VCOUNT     0x1e60
 
 /* DWGCTL fields (ATHENA layout). */
-#define DWG_OPCOD_MASK  0x0000000f
-#define DWG_ATYPE_MASK  0x00000030
-#define DWG_ATYPE_RPL   0x00000000
-#define DWG_ATYPE_RSTR  0x00000010
-#define DWG_ATYPE_ANTI  0x00000020
-#define DWG_ATYPE_ZI    0x00000030
-#define DWG_BLOCKM      0x00000040
-#define DWG_LINEAR      0x00000080
-#define DWG_BOP_SHIFT   16
-#define DWG_TRANS_SHIFT 20
-#define DWG_ALPHADIT    (1u << 24)
-#define DWG_BLTMOD_MASK (3u << 25)
-#define DWG_BMONO       (0u << 25)
-#define DWG_BPLAN       (1u << 25)
-#define DWG_BFCOL       (2u << 25)
-#define DWG_BUCOL       (3u << 25)
-#define DWG_ZDRWEN      (1u << 25)
-#define DWG_ZLTE        (1u << 26)
-#define DWG_HBGR        (1u << 27)
-#define DWG_HCPRS       (1u << 28)
-#define DWG_PATTERN     (1u << 29)
-#define DWG_TRANSC      (1u << 30)
+#define DWG_OPCOD_MASK     0x0000000f
+#define DWG_ATYPE_MASK     0x00000030
+#define DWG_ATYPE_RPL      0x00000000
+#define DWG_ATYPE_RSTR     0x00000010
+#define DWG_ATYPE_ANTI     0x00000020
+#define DWG_ATYPE_ZI       0x00000030
+#define DWG_BLOCKM         0x00000040
+#define DWG_LINEAR         0x00000080
+#define DWG_BOP_SHIFT      16
+#define DWG_TRANS_SHIFT    20
+#define DWG_ALPHADIT       (1u << 24)
+#define DWG_BLTMOD_MASK    (3u << 25)
+#define DWG_BMONO          (0u << 25)
+#define DWG_BPLAN          (1u << 25)
+#define DWG_BFCOL          (2u << 25)
+#define DWG_BUCOL          (3u << 25)
+#define DWG_ZDRWEN         (1u << 25)
+#define DWG_ZLTE           (1u << 26)
+#define DWG_HBGR           (1u << 27)
+#define DWG_HCPRS          (1u << 28)
+#define DWG_PATTERN        (1u << 29)
+#define DWG_TRANSC         (1u << 30)
 
 #define OPC_LINE_OPEN      0x0
 #define OPC_AUTOLINE_OPEN  0x1
@@ -197,7 +211,7 @@
 #define DMAMOD_VECTOR   2
 #define DMAMOD_IDUMP    3
 
-#define ATHENA_REV 0xa2681702 /* "TITAN" id; low byte 02h identifies the ATHENA (Impression Plus/Lite). */
+#define ATHENA_REV      0xa2681702 /* "TITAN" id; low byte 02h identifies the ATHENA (Impression Plus/Lite). */
 
 enum {
     LOG_OFF = 0,
@@ -267,17 +281,17 @@ typedef struct athena_t {
     uint32_t win_base;
     int      win_enabled;
 
-    uint8_t  aux_idx;
-    uint8_t  aux[16];
-    uint8_t  dac_idx;   /* TVP3026 index register, as last written */
-    uint8_t  dac_last;  /* last byte read from the RAMDAC */
-    char     mode_desc[160]; /* last mode logged at Summary level */
-    uint8_t  pos_46e8;
+    uint8_t aux_idx;
+    uint8_t aux[16];
+    uint8_t dac_idx;        /* TVP3026 index register, as last written */
+    uint8_t dac_last;       /* last byte read from the RAMDAC */
+    char    mode_desc[160]; /* last mode logged at Summary level */
+    uint8_t pos_46e8;
 
     /* External device space (DUBIC / VIWIC / clock generator / expansion):
        not fitted in No DUBIC mode, kept only so reads return what was
        written while the accesses are logged. */
-    uint8_t  ext[0x400];
+    uint8_t ext[0x400];
 
     /* Byte accumulator for dword registers reached through a 16-bit bus. */
     uint32_t acc_val;
@@ -295,7 +309,7 @@ typedef struct athena_t {
     int      busy_op;
     int      iload_x;
     int      iload_lines;
-    uint8_t  cprs_buf[8];               /* 24-bit packed ILOAD bytes pending */
+    uint8_t  cprs_buf[8]; /* 24-bit packed ILOAD bytes pending */
     int      cprs_n;
     uint32_t iload_src;
     uint32_t idump_src;
@@ -303,8 +317,8 @@ typedef struct athena_t {
     int      idump_lines;
     int      idump_left; /* host dwords still to be read */
 
-    uint8_t  *ztag;
-    uint32_t  zmask;
+    uint8_t *ztag;
+    uint32_t zmask;
 
     uint32_t log_unhandled;
 } athena_t;
@@ -316,7 +330,7 @@ static video_timings_t timing_athena_vlb = { .type = VIDEO_BUS, .write_b = 4, .w
 static const uint32_t mapsel_base[8] = { 0, 0xac000, 0xc8000, 0xcc000, 0xd0000, 0xd4000, 0xd8000, 0xdc000 };
 
 static const uint8_t trans_masks[16][16] = {
-  // clang-format off
+    // clang-format off
     { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 },
     { 1,0,1,0, 0,1,0,1, 1,0,1,0, 0,1,0,1 },
     { 0,1,0,1, 1,0,1,0, 0,1,0,1, 1,0,1,0 },
@@ -333,16 +347,31 @@ static const uint8_t trans_masks[16][16] = {
     { 0,0,0,0, 0,0,0,1, 0,0,0,0, 0,1,0,0 },
     { 0,0,1,0, 0,0,0,0, 1,0,0,0, 0,0,0,0 },
     { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 }
-  // clang-format on
+    // clang-format on
 };
 
 /* 16-bit dithering, measured on a real ATHENA: each channel's 8-bit
    intensity gets an offset of 0-7 that depends on (y & 3, x & 3), then
    keeps its top five bits. Red uses 7 - Bayer/2; green is red upside down;
    blue has its own arrangement. */
-static const uint8_t dither_r[4][4] = { { 7, 3, 6, 2 }, { 1, 5, 0, 4 }, { 6, 2, 7, 3 }, { 0, 4, 1, 5 } };
-static const uint8_t dither_g[4][4] = { { 0, 4, 1, 5 }, { 6, 2, 7, 3 }, { 1, 5, 0, 4 }, { 7, 3, 6, 2 } };
-static const uint8_t dither_b[4][4] = { { 2, 6, 3, 7 }, { 4, 0, 5, 1 }, { 3, 7, 2, 6 }, { 5, 1, 4, 0 } };
+static const uint8_t dither_r[4][4] = {
+    { 7, 3, 6, 2 },
+    { 1, 5, 0, 4 },
+    { 6, 2, 7, 3 },
+    { 0, 4, 1, 5 }
+};
+static const uint8_t dither_g[4][4] = {
+    { 0, 4, 1, 5 },
+    { 6, 2, 7, 3 },
+    { 1, 5, 0, 4 },
+    { 7, 3, 6, 2 }
+};
+static const uint8_t dither_b[4][4] = {
+    { 2, 6, 3, 7 },
+    { 4, 0, 5, 1 },
+    { 3, 7, 2, 6 },
+    { 5, 1, 4, 0 }
+};
 
 static inline int
 dither5(int c, int off)
@@ -351,15 +380,17 @@ dither5(int c, int off)
     return (c > 31) ? 31 : c;
 }
 
-static void athena_recalc_mapping(athena_t *athena);
-static void athena_dwg_write(athena_t *athena, uint32_t addr, uint32_t val);
-static void athena_iload_data(athena_t *athena, uint32_t val);
+static void     athena_recalc_mapping(athena_t *athena);
+static void     athena_dwg_write(athena_t *athena, uint32_t addr, uint32_t val);
+static void     athena_iload_data(athena_t *athena, uint32_t val);
 static uint32_t athena_idump_data(athena_t *athena);
 
 /* ------------------------------------------------------------------ */
 /* Logging                                                             */
 /* ------------------------------------------------------------------ */
 
+/* Diagnostic logging, compiled in with ENABLE_MGA_ATHENA_LOG: the card's
+   settings then offer a log level (summary, registers, every access). */
 static void
 athena_log(athena_t *athena, int level, const char *fmt, ...)
 {
@@ -389,7 +420,7 @@ athena_build_straps(athena_t *athena, int mapsel, int product, int pcbrev, int v
        046D09D9 / 1246DFE2, which adds nodubic<1> and tram (variant 1). The bus
        dependent bits (55-57, 58, 61:59, 63:62) follow the ATHENA
        specification for the ISA/VLB boards. */
-    vd |= 0x19;                                /* VD<4:0>   internal */
+    vd |= 0x19; /* VD<4:0>   internal */
     if (!athena->is_pci)
         vd |= (uint64_t) 1 << 5;               /* VD<5>     vgaen0, 46E8 feature */
     vd |= (uint64_t) 0x027 << 6;               /* VD<15:6>  internal */
@@ -403,34 +434,34 @@ athena_build_straps(athena_t *athena, int mapsel, int product, int pcbrev, int v
     rambank = 1 << 1;
     if (athena->vram_size > (2 << 20))
         rambank |= (1 << 8);
-    vd |= (uint64_t) (rambank & 0xff) << 25;   /* VD<32:25> */
-    vd |= (uint64_t) 1 << 33;                  /* VD<34:33> ramspeed = 01 */
+    vd |= (uint64_t) (rambank & 0xff) << 25; /* VD<32:25> */
+    vd |= (uint64_t) 1 << 33;                /* VD<34:33> ramspeed = 01 */
     vd |= (uint64_t) ((rambank >> 8) & 1) << 35;
     /* VD<36> HiRes/ = 0 (1600x1200 capable). */
     if (athena->is_pci)
-        vd |= (uint64_t) 1 << 37;              /* vgaen1: VGA on, no 46E8 (PCI) */
-    vd |= (uint64_t) 1 << 38;                  /* testwren pull-up */
-    vd |= (uint64_t) 1 << 39;                  /* reserved, high */
-    vd |= (uint64_t) 0xdf << 40;               /* VD<47:40> internal */
+        vd |= (uint64_t) 1 << 37; /* vgaen1: VGA on, no 46E8 (PCI) */
+    vd |= (uint64_t) 1 << 38;     /* testwren pull-up */
+    vd |= (uint64_t) 1 << 39;     /* reserved, high */
+    vd |= (uint64_t) 0xdf << 40;  /* VD<47:40> internal */
     /* VD<48> 200MHz = 0. */
     if (variant)
-        vd |= (uint64_t) 1 << 49;              /* nodubic<1> */
-    vd |= (uint64_t) 1 << 50;                  /* nodubic<0> (inverted) */
+        vd |= (uint64_t) 1 << 49; /* nodubic<1> */
+    vd |= (uint64_t) 1 << 50;     /* nodubic<0> (inverted) */
     /* VD<52:51> hyperpg = 0, VD<53> expdev = 0. */
     if (variant)
-        vd |= (uint64_t) 1 << 54;              /* tram */
+        vd |= (uint64_t) 1 << 54; /* tram */
     if (athena->is_pci) {
-        vd |= (uint64_t) 1 << 57;              /* above1meg (inverted) -> 0 */
+        vd |= (uint64_t) 1 << 57; /* above1meg (inverted) -> 0 */
         /* VD<58> = 0: driverdy 1, VD<61:59> mapsel 010, VD<63:62> config 00,
            as the specification requires of a PCI board. */
         vd |= (uint64_t) 2 << 59;
     } else {
-        vd |= (uint64_t) 1 << 55;              /* isa */
-        vd |= (uint64_t) 1 << 56;              /* pci (inverted) -> 0 */
-        vd |= (uint64_t) 1 << 57;              /* above1meg (inverted) -> 0 */
-        vd |= (uint64_t) 1 << 58;              /* driverdy (inverted) -> 0 */
-        vd |= (uint64_t) (mapsel & 7) << 59;   /* VD<61:59> mapsel */
-        vd |= (uint64_t) 1 << 62;              /* config<1:0> = 01, 16-bit */
+        vd |= (uint64_t) 1 << 55;            /* isa */
+        vd |= (uint64_t) 1 << 56;            /* pci (inverted) -> 0 */
+        vd |= (uint64_t) 1 << 57;            /* above1meg (inverted) -> 0 */
+        vd |= (uint64_t) 1 << 58;            /* driverdy (inverted) -> 0 */
+        vd |= (uint64_t) (mapsel & 7) << 59; /* VD<61:59> mapsel */
+        vd |= (uint64_t) 1 << 62;            /* config<1:0> = 01, 16-bit */
     }
 
     return vd;
@@ -442,17 +473,17 @@ athena_hard_reset(athena_t *athena)
     uint64_t vd = athena->straps;
 
     athena->config = 0;
-    athena->config |= (uint32_t) ((vd >> 62) & 3);                 /* config<1:0> */
-    athena->config |= (uint32_t) (!((vd >> 50) & 1)) << 4;          /* nodubic<0> */
-    athena->config |= (uint32_t) (!((vd >> 58) & 1)) << 8;          /* driverdy */
+    athena->config |= (uint32_t) ((vd >> 62) & 3);         /* config<1:0> */
+    athena->config |= (uint32_t) (!((vd >> 50) & 1)) << 4; /* nodubic<0> */
+    athena->config |= (uint32_t) (!((vd >> 58) & 1)) << 8; /* driverdy */
     if (((vd >> 5) & 1) || ((vd >> 37) & 1))
         athena->config |= CFG_BIOSEN | CFG_VGAEN;
-    athena->config |= (uint32_t) (!((vd >> 57) & 1)) << 12;         /* above1meg */
+    athena->config |= (uint32_t) (!((vd >> 57) & 1)) << 12; /* above1meg */
     athena->config |= (uint32_t) ((vd >> 59) & 7) << CFG_MAPSEL_SHIFT;
-    athena->config |= (uint32_t) (!((vd >> 56) & 1)) << 27;         /* pci */
-    athena->config |= (uint32_t) ((vd >> 55) & 1) << 28;            /* isa */
+    athena->config |= (uint32_t) (!((vd >> 56) & 1)) << 27; /* pci */
+    athena->config |= (uint32_t) ((vd >> 55) & 1) << 28;    /* isa */
 
-    athena->opmode    = (uint32_t) ((vd >> 24) & 1) << 11;          /* vgabank0 */
+    athena->opmode    = (uint32_t) ((vd >> 24) & 1) << 11; /* vgabank0 */
     athena->crtc_ctrl = 0;
     athena->rst       = 0;
     athena->test      = (uint32_t) (!((vd >> 38) & 1)) << 9;
@@ -483,8 +514,7 @@ athena_vga_out(uint16_t addr, uint8_t val, athena_t *athena)
     uint8_t old;
 
     /* The auxiliary index/data ports stay at 3DEh/3DFh in both modes. */
-    if ((addr != 0x3de) && (addr != 0x3df) &&
-        ((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
+    if ((addr != 0x3de) && (addr != 0x3df) && ((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
         addr ^= 0x60;
 
     switch (addr) {
@@ -566,8 +596,7 @@ athena_vga_in(uint16_t addr, athena_t *athena)
     uint8_t ret;
 
     /* The auxiliary index/data ports stay at 3DEh/3DFh in both modes. */
-    if ((addr != 0x3de) && (addr != 0x3df) &&
-        ((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
+    if ((addr != 0x3de) && (addr != 0x3df) && ((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
         addr ^= 0x60;
 
     switch (addr) {
@@ -630,7 +659,7 @@ athena_in(uint16_t addr, void *priv)
 {
     athena_t *athena = (athena_t *) priv;
 
-    uint8_t   ret;
+    uint8_t ret;
 
     if (!(athena->config & CFG_VGAEN) || (athena->is_pci && !(athena->pci_cmd & PCI_COMMAND_IO)))
         return 0xff;
@@ -728,10 +757,10 @@ athena_recalctimings(svga_t *svga)
            of a 1600x1200 desktop in 1024x768x8 reads start 151C8, which is
            432 x 1600 + 576 bytes in 8-byte units. svga adds rowoffset x 8
            bytes per line and starts at memaddr_latch x 4 bytes. */
-        svga->rowoffset      = svga->crtc[0x13] * 2 * bytes_pp;
-        svga->memaddr_latch  = (((athena->aux[0x0a] & 3) << 16) | (svga->crtc[0xc] << 8) | svga->crtc[0xd]) * 2 * bytes_pp;
-        svga->packed_chain4  = 1;
-        svga->fb_only        = 1;
+        svga->rowoffset     = svga->crtc[0x13] * 2 * bytes_pp;
+        svga->memaddr_latch = (((athena->aux[0x0a] & 3) << 16) | (svga->crtc[0xc] << 8) | svga->crtc[0xd]) * 2 * bytes_pp;
+        svga->packed_chain4 = 1;
+        svga->fb_only       = 1;
 
         if ((svga->bpp < 8) || (svga->bpp == 24)) {
             svga->bpp = (bytes_pp == 4) ? 32 : ((bytes_pp == 2) ? 15 : 8);
@@ -1032,7 +1061,7 @@ athena_wr_pix(athena_t *athena, uint32_t pix, uint32_t val)
 
     switch (athena_pwidth(athena)) {
         case 1:
-            addr                            = (pix << 1) & athena->vram_mask;
+            addr = (pix << 1) & athena->vram_mask;
             m &= 0xffff;
             *(uint16_t *) &svga->vram[addr] = (val & m) | (*(uint16_t *) &svga->vram[addr] & ~m);
             break;
@@ -1041,13 +1070,13 @@ athena_wr_pix(athena_t *athena, uint32_t pix, uint32_t val)
             *(uint32_t *) &svga->vram[addr] = (val & m) | (*(uint32_t *) &svga->vram[addr] & ~m);
             break;
         default:
-            addr             = pix & athena->vram_mask;
+            addr = pix & athena->vram_mask;
             m &= 0xff;
             svga->vram[addr] = (val & m) | (svga->vram[addr] & ~m);
             break;
     }
     svga->changedvram[addr >> 12] = changeframecount;
-    athena->istat |= 4;                       /* pickists: the engine wrote a pixel */
+    athena->istat |= 4; /* pickists: the engine wrote a pixel */
     athena->dw.dst_latch = *(uint64_t *) &svga->vram[addr & ~7];
 }
 
@@ -1129,7 +1158,6 @@ athena_ztag_update(athena_t *athena, uint32_t pix, int blockm)
         athena->ztag[idx >> 3] &= ~(1 << (idx & 7));
 }
 
-
 /* Depth buffer. On the Impression Plus the 16-bit Z of a pixel lives in
    VRAM, half the memory above its intensity pixel (SXCI clears it with an
    ordinary fill at YDSTORG + 80000h on a 2 MB board). */
@@ -1185,9 +1213,9 @@ athena_shade_color(athena_t *athena, int x)
     /* Out of range (measured): with the top two bits of the 24-bit
        intensity at 10 (256-383) it saturates at 255; at 11 (384-511, that
        is negative) it reads 0. */
-    int                 r  = athena_clamp_intensity(dw->dr[4]);
-    int                 g  = athena_clamp_intensity(dw->dr[8]);
-    int                 b  = athena_clamp_intensity(dw->dr[12]);
+    int r = athena_clamp_intensity(dw->dr[4]);
+    int g = athena_clamp_intensity(dw->dr[8]);
+    int b = athena_clamp_intensity(dw->dr[12]);
 
     switch (athena_pwidth(athena)) {
         case 1:
@@ -1255,8 +1283,8 @@ athena_draw_line(athena_t *athena, int closed, int autoline)
     int           stylelen = ((dw->shift >> 16) & 0x7f);
 
     if (autoline) {
-        int dx = end_x - start_x;
-        int dy = end_y - start_y;
+        int dx  = end_x - start_x;
+        int dy  = end_y - start_y;
         int adx = (dx < 0) ? -dx : dx;
         int ady = (dy < 0) ? -dy : dy;
 
@@ -1274,9 +1302,9 @@ athena_draw_line(athena_t *athena, int closed, int autoline)
             err = 2 * adx - ady - sdy;
             len = ady;
         }
-        dw->sgn = (dw->sgn & ~7) | (xmajor ? 1 : 0) | (sdxl ? 2 : 0) | (sdy ? 4 : 0);
-        x       = start_x;
-        dw->ydst = start_y;
+        dw->sgn      = (dw->sgn & ~7) | (xmajor ? 1 : 0) | (sdxl ? 2 : 0) | (sdy ? 4 : 0);
+        x            = start_x;
+        dw->ydst     = start_y;
         dw->ydst_lin = (int32_t) (int16_t) start_y * (int32_t) (dw->pitch & 0x1fe0) + dw->ydstorg;
         dw->selline  = start_y & 7;
     } else {
@@ -1297,9 +1325,9 @@ athena_draw_line(athena_t *athena, int closed, int autoline)
             uint32_t pix = dw->ydst_lin + x;
 
             if (atype == DWG_ATYPE_ZI) {
-                int       pass = 1;
-                uint16_t  z    = (dw->dr[0] < 0) ? 0 : (uint16_t) (((uint32_t) dw->dr[0] >> 15) > 0xffff ? 0xffff : ((uint32_t) dw->dr[0] >> 15));
-                uint32_t  zi   = pix & athena->zmask;
+                int      pass = 1;
+                uint16_t z    = (dw->dr[0] < 0) ? 0 : (uint16_t) (((uint32_t) dw->dr[0] >> 15) > 0xffff ? 0xffff : ((uint32_t) dw->dr[0] >> 15));
+                uint32_t zi   = pix & athena->zmask;
 
                 if (dw->dwgctl & DWG_ZDRWEN) {
                     uint16_t old_z = (athena->ztag[zi >> 3] & (1 << (zi & 7))) ? (uint16_t) (dw->fcol & 0xffff) : athena_z_read(athena, pix);
@@ -1344,14 +1372,14 @@ athena_draw_line(athena_t *athena, int closed, int autoline)
                 x += sdxl ? -1 : 1;
             err += k2;
             dw->dr[0] += dw->dr[3];
-            dw->dr[4] = athena_dr_signext24(dw->dr[4] + dw->dr[7]);
-            dw->dr[8] = athena_dr_signext24(dw->dr[8] + dw->dr[11]);
+            dw->dr[4]  = athena_dr_signext24(dw->dr[4] + dw->dr[7]);
+            dw->dr[8]  = athena_dr_signext24(dw->dr[8] + dw->dr[11]);
             dw->dr[12] = athena_dr_signext24(dw->dr[12] + dw->dr[15]);
         } else {
             err += k1;
             dw->dr[0] += dw->dr[2];
-            dw->dr[4] = athena_dr_signext24(dw->dr[4] + dw->dr[6]);
-            dw->dr[8] = athena_dr_signext24(dw->dr[8] + dw->dr[10]);
+            dw->dr[4]  = athena_dr_signext24(dw->dr[4] + dw->dr[6]);
+            dw->dr[8]  = athena_dr_signext24(dw->dr[8] + dw->dr[10]);
             dw->dr[12] = athena_dr_signext24(dw->dr[12] + dw->dr[14]);
         }
     }
@@ -1394,24 +1422,24 @@ athena_trap_step_edges(athena_t *athena)
 static void
 athena_draw_trap(athena_t *athena)
 {
-    athena_dwg_t  *dw     = &athena->dw;
-    int            atype  = dw->dwgctl & DWG_ATYPE_MASK;
-    int            blockm = !!(dw->dwgctl & DWG_BLOCKM);
-    int            transc = !!(dw->dwgctl & DWG_TRANSC);
+    athena_dwg_t *dw     = &athena->dw;
+    int           atype  = dw->dwgctl & DWG_ATYPE_MASK;
+    int           blockm = !!(dw->dwgctl & DWG_BLOCKM);
+    int           transc = !!(dw->dwgctl & DWG_TRANSC);
     /* TRAP always applies the 8x8 mono pattern in SRC0-3: FCOL where it is
        1, BCOL (or nothing with TRANSC) where it is 0. The Windows drivers
        keep SRC all ones for solid fills and load a dither pattern for
        colours between palette entries, e.g. the FFFFFE inactive title of
        MGA8.DRV as white with a few FB pixels (traced on the real card). */
-    int            patt   = 1;
-    int            tsel   = (dw->dwgctl >> DWG_TRANS_SHIFT) & 0xf;
-    int            lines  = dw->len & 0xffff;
-    int            down   = !(dw->sgn & 4);
+    int patt  = 1;
+    int tsel  = (dw->dwgctl >> DWG_TRANS_SHIFT) & 0xf;
+    int lines = dw->len & 0xffff;
+    int down  = !(dw->sgn & 4);
 
     for (int y = 0; y < lines; y++) {
-        const uint8_t *trans = &trans_masks[tsel][(dw->selline & 3) * 4];
-        int16_t        x_l   = dw->fxleft;
-        int16_t        x_r   = dw->fxright;
+        const uint8_t *trans   = &trans_masks[tsel][(dw->selline & 3) * 4];
+        int16_t        x_l     = dw->fxleft;
+        int16_t        x_r     = dw->fxright;
         int16_t        old_x_l = x_l;
 
         if (atype == DWG_ATYPE_ZI) {
@@ -1427,7 +1455,7 @@ athena_draw_trap(athena_t *athena)
                     uint32_t pix  = dw->ydst_lin + x_l;
                     int      pass = 1;
 
-                    uint32_t zi   = pix & athena->zmask;
+                    uint32_t zi = pix & athena->zmask;
                     /* 17.15; values past FFFFh saturate (measured). */
                     uint32_t zraw = (uint32_t) dw->dr[0] >> 15;
                     uint16_t z    = (zraw > 0xffff) ? 0xffff : (uint16_t) zraw;
@@ -1446,8 +1474,8 @@ athena_draw_trap(athena_t *athena)
                 }
 
                 dw->dr[0] += dw->dr[2];
-                dw->dr[4] = athena_dr_signext24(dw->dr[4] + dw->dr[6]);
-                dw->dr[8] = athena_dr_signext24(dw->dr[8] + dw->dr[10]);
+                dw->dr[4]  = athena_dr_signext24(dw->dr[4] + dw->dr[6]);
+                dw->dr[8]  = athena_dr_signext24(dw->dr[8] + dw->dr[10]);
                 dw->dr[12] = athena_dr_signext24(dw->dr[12] + dw->dr[14]);
 
                 if (x_l > x_r)
@@ -1467,8 +1495,8 @@ athena_draw_trap(athena_t *athena)
                 int dx = (int16_t) (dw->fxleft - old_x_l);
 
                 dw->dr[0] += dx * dw->dr[2];
-                dw->dr[4] = athena_dr_signext24(dw->dr[4] + dx * dw->dr[6]);
-                dw->dr[8] = athena_dr_signext24(dw->dr[8] + dx * dw->dr[10]);
+                dw->dr[4]  = athena_dr_signext24(dw->dr[4] + dx * dw->dr[6]);
+                dw->dr[8]  = athena_dr_signext24(dw->dr[8] + dx * dw->dr[10]);
                 dw->dr[12] = athena_dr_signext24(dw->dr[12] + dx * dw->dr[14]);
             }
         } else {
@@ -1506,14 +1534,14 @@ athena_draw_trap(athena_t *athena)
 static void
 athena_draw_bitblt(athena_t *athena)
 {
-    athena_dwg_t *dw     = &athena->dw;
-    uint32_t      bltmod = dw->dwgctl & DWG_BLTMOD_MASK;
-    int           transc = !!(dw->dwgctl & DWG_TRANSC);
-    int           tsel   = (dw->dwgctl >> DWG_TRANS_SHIFT) & 0xf;
-    int           lines  = dw->len & 0xffff;
+    athena_dwg_t *dw       = &athena->dw;
+    uint32_t      bltmod   = dw->dwgctl & DWG_BLTMOD_MASK;
+    int           transc   = !!(dw->dwgctl & DWG_TRANSC);
+    int           tsel     = (dw->dwgctl >> DWG_TRANS_SHIFT) & 0xf;
+    int           lines    = dw->len & 0xffff;
     int           scanleft = dw->sgn & 1;
-    int           x_dir  = scanleft ? -1 : 1;
-    int           down   = !(dw->sgn & 4);
+    int           x_dir    = scanleft ? -1 : 1;
+    int           down     = !(dw->sgn & 4);
     int32_t       src;
 
     if (dw->dwgctl & DWG_LINEAR)
@@ -1600,7 +1628,7 @@ athena_draw_bitblt(athena_t *athena)
                    18 bits of the 24-bit source address. */
                 dw->ar[0] = sext18(dw->ar[0] + dw->ar[5]);
                 dw->ar[3] = sext24(dw->ar[3] + dw->ar[5]);
-                src = dw->ar[3];
+                src       = dw->ar[3];
                 break;
             }
             src += x_dir;
@@ -1643,9 +1671,9 @@ athena_iload_start(athena_t *athena)
 static int
 athena_iload_pixel(athena_t *athena, uint32_t val, int mono)
 {
-    athena_dwg_t *dw  = &athena->dw;
-    int           x   = athena->iload_x;
-    int           eol = 0;
+    athena_dwg_t *dw      = &athena->dw;
+    int           x       = athena->iload_x;
+    int           eol     = 0;
     int           src_eol = 0;
 
     if (athena->iload_lines <= 0)
@@ -1731,7 +1759,7 @@ athena_iload_data(athena_t *athena, uint32_t val)
                 for (int i = 0; i < 4; i++)
                     athena->cprs_buf[athena->cprs_n++] = (val >> (i * 8)) & 0xff;
                 while (athena->cprs_n >= 3) {
-                    const uint8_t *p   = athena->cprs_buf;
+                    const uint8_t *p = athena->cprs_buf;
                     int            eol;
 
                     if (dw->dwgctl & DWG_HBGR)
@@ -1816,8 +1844,8 @@ athena_idump_pixel(athena_t *athena, int *eol)
 
     *eol = 0;
     if ((athena->idump_src & 0x3ffff) == ((uint32_t) dw->ar[0] & 0x3ffff)) {
-        dw->ar[0] = sext18(dw->ar[0] + dw->ar[5]);
-        dw->ar[3] = sext24(dw->ar[3] + dw->ar[5]);
+        dw->ar[0]         = sext18(dw->ar[0] + dw->ar[5]);
+        dw->ar[3]         = sext24(dw->ar[3] + dw->ar[5]);
         athena->idump_src = dw->ar[3];
         athena->idump_lines--;
         *eol = 1;
@@ -1911,7 +1939,6 @@ athena_start(athena_t *athena)
     }
 }
 
-
 static void
 athena_set_ydst(athena_t *athena, uint32_t val)
 {
@@ -1931,9 +1958,9 @@ athena_set_ydst(athena_t *athena, uint32_t val)
 static void
 athena_dwg_write(athena_t *athena, uint32_t addr, uint32_t val)
 {
-    athena_dwg_t *dw    = &athena->dw;
-    int           go    = !!(addr & REG_GO);
-    uint32_t      reg   = (addr & ~REG_GO) & 0x1ffc;
+    athena_dwg_t *dw  = &athena->dw;
+    int           go  = !!(addr & REG_GO);
+    uint32_t      reg = (addr & ~REG_GO) & 0x1ffc;
 
     athena_log(athena, LOG_ALL, "Athena: DWG[%04X] = %08X%s\n", reg, val, go ? " GO" : "");
 
@@ -1969,10 +1996,10 @@ athena_dwg_write(athena_t *athena, uint32_t addr, uint32_t val)
             dw->src[(reg - REG_SRC0) >> 2] = val;
             break;
         case REG_XYSTRT:
-            dw->xdst  = (int16_t) (val & 0xffff);
-            dw->ar[5] = (int16_t) (val & 0xffff);
-            dw->ar[6] = (int16_t) (val >> 16);
-            dw->ydst  = (uint32_t) (int32_t) (int16_t) (val >> 16) & 0xffffff;
+            dw->xdst     = (int16_t) (val & 0xffff);
+            dw->ar[5]    = (int16_t) (val & 0xffff);
+            dw->ar[6]    = (int16_t) (val >> 16);
+            dw->ydst     = (uint32_t) (int32_t) (int16_t) (val >> 16) & 0xffffff;
             dw->ydst_lin = (int32_t) (int16_t) (val >> 16) * (int32_t) (dw->pitch & 0x1fe0) + dw->ydstorg;
             dw->selline  = (val >> 16) & 7;
             break;
@@ -2127,7 +2154,7 @@ athena_pdma_write(athena_t *athena, uint32_t val)
 static uint8_t
 athena_host_read_b(athena_t *athena, uint32_t addr)
 {
-    uint32_t reg   = 0x1e00 | (addr & 0x7c);   /* 1E80-1EFF mirrors 1E00-1E7F */
+    uint32_t reg   = 0x1e00 | (addr & 0x7c); /* 1E80-1EFF mirrors 1E00-1E7F */
     int      shift = (addr & 3) * 8;
     uint32_t val   = 0;
 
@@ -2268,7 +2295,7 @@ athena_host_write_b(athena_t *athena, uint32_t addr, uint8_t val)
             athena_log(athena, LOG_ALL, "Athena: OPMODE %08X\n", athena->opmode);
             break;
         case REG_CRTC_CTRL:
-            old = athena->crtc_ctrl;
+            old               = athena->crtc_ctrl;
             athena->crtc_ctrl = (athena->crtc_ctrl & ~mask) | v;
             if (old != athena->crtc_ctrl) {
                 athena_log(athena, LOG_REGS, "Athena: CRTC_CTRL %08X\n", athena->crtc_ctrl);
@@ -2333,9 +2360,9 @@ athena_ext_read(athena_t *athena, uint32_t addr)
             if (athena->dac_idx == 0x01)
                 ret = 0x03;
             else if (athena->dac_idx == 0x2b)
-                ret |= 0x1f;            /* GPIO pins float high on the board */
+                ret |= 0x1f; /* GPIO pins float high on the board */
             else if (athena->dac_idx == 0x3a)
-                ret = 0x00;             /* sense test: no comparator trip */
+                ret = 0x00; /* sense test: no comparator trip */
             else if ((athena->dac_idx < 0x40) && ((echo >> athena->dac_idx) & 1))
                 ret = athena->dac_last;
         }
@@ -2442,8 +2469,7 @@ athena_win_readl(uint32_t addr, void *priv)
         return ret;
     }
 
-    return athena_win_readb(addr, priv) | (athena_win_readb(addr + 1, priv) << 8) |
-           (athena_win_readb(addr + 2, priv) << 16) | ((uint32_t) athena_win_readb(addr + 3, priv) << 24);
+    return athena_win_readb(addr, priv) | (athena_win_readb(addr + 1, priv) << 8) | (athena_win_readb(addr + 2, priv) << 16) | ((uint32_t) athena_win_readb(addr + 3, priv) << 24);
 }
 
 static uint16_t
@@ -2498,8 +2524,8 @@ athena_win_write_common(athena_t *athena, uint32_t off, uint32_t val, int size)
         for (int i = 0; i < size; i++) {
             uint32_t a = athena_vramwin_addr(athena, off + i);
 
-            svga->vram[a]               = (val >> (i * 8)) & 0xff;
-            svga->changedvram[a >> 12]  = changeframecount;
+            svga->vram[a]              = (val >> (i * 8)) & 0xff;
+            svga->changedvram[a >> 12] = changeframecount;
         }
         return;
     }
@@ -2574,7 +2600,11 @@ athena_init(const device_t *info)
     athena->is_pci    = !!(info->flags & DEVICE_PCI);
     athena->vram_size = device_get_config_int("memory") << 20;
     athena->vram_mask = athena->vram_size - 1;
+#ifdef ENABLE_MGA_ATHENA_LOG
     athena->log_level = device_get_config_int("diag_log");
+#else
+    athena->log_level = LOG_OFF;
+#endif
 
     switch (athena->is_pci ? 0 : device_get_config_hex20("base")) {
         case 0xc8000:
@@ -2699,7 +2729,7 @@ athena_force_redraw(void *priv)
 }
 
 static const device_config_t athena_config[] = {
-  // clang-format off
+    // clang-format off
     {
         .name           = "memory",
         .description    = "Memory size",
@@ -2757,6 +2787,7 @@ static const device_config_t athena_config[] = {
         .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
+#ifdef ENABLE_MGA_ATHENA_LOG
     {
         .name           = "diag_log",
         .description    = "Diagnostic log",
@@ -2774,12 +2805,13 @@ static const device_config_t athena_config[] = {
         },
         .bios           = { { 0 } }
     },
+#endif
     { .name = "", .description = "", .type = CONFIG_END }
-  // clang-format on
+    // clang-format on
 };
 
 static const device_config_t athena_pci_config[] = {
-  // clang-format off
+    // clang-format off
     {
         .name           = "memory",
         .description    = "Memory size",
@@ -2825,6 +2857,7 @@ static const device_config_t athena_pci_config[] = {
         },
         .bios           = { { 0 } }
     },
+#ifdef ENABLE_MGA_ATHENA_LOG
     {
         .name           = "diag_log",
         .description    = "Diagnostic log",
@@ -2842,8 +2875,9 @@ static const device_config_t athena_pci_config[] = {
         },
         .bios           = { { 0 } }
     },
+#endif
     { .name = "", .description = "", .type = CONFIG_END }
-  // clang-format on
+    // clang-format on
 };
 
 const device_t mga_impression_plus_isa_device = {
