@@ -1,0 +1,623 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          ESS Maestro-2E (ES1978) PCI audio, in two forms:
+ *
+ *          - ESS's reference design (subsystem 125D:1978), for ESS's own
+ *            Maestro-2E drivers, which install Sensaura 3D on every
+ *            Maestro-2E;
+ *          - the Diamond Monster Sound MX400 (subsystem 1092:4000), whose
+ *            "Canyon3D" ES1970 is a Maestro-2E as far as every driver can
+ *            tell: same PCI ID, chip told apart only by the revision.
+ *
+ *          This file connects the chip model (snd_maestro_core.c) to
+ *          86Box: PCI identity and the I/O BAR, bus-master reads, the
+ *          interrupt line, the Bob timer, the AC'97 codec and the sound
+ *          output.
+ *
+ *          Early version: DirectSound-style playback through the wave
+ *          processor only. Not yet: the ASSP (Sensaura 3D, FM), recording,
+ *          the legacy Sound Blaster / FM / MPU-401 / game port, S/PDIF and
+ *          the MX400's rear outputs.
+ *
+ * Authors: Z2k Retro and contributors.
+ *
+ *          Copyright 2026 Z2k Retro.
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <math.h>
+#define HAVE_STDARG_H
+#include <86box/86box.h>
+#include "cpu.h"
+#include <86box/device.h>
+#include <86box/dma.h>
+#include <86box/io.h>
+#include <86box/mem.h>
+#include <86box/pci.h>
+#include <86box/timer.h>
+#include <86box/sound.h>
+#include <86box/snd_ac97.h>
+#include <86box/plat_unused.h>
+#include <86box/plat.h>
+#include <86box/path.h>
+
+#include "snd_maestro_core.h"
+
+#define MST_VENDOR   0x125d
+#define MST_DEVICE   0x1978
+#define MST_REVISION 0x10 /* as read from a real MX400 */
+
+enum {
+    MST_MODEL_ESS   = 0,
+    MST_MODEL_MX400 = 1
+};
+
+typedef struct maestro_t {
+    mst_chip_t   *chip;
+    ac97_codec_t *codec;
+    int           model;
+    int           rear_mix;
+
+    uint8_t  pci_regs[256];
+    uint8_t  pci_slot;
+    uint8_t  irq_state;
+    uint16_t bar0;
+    uint16_t io_mapped;
+
+    pc_timer_t block_timer;
+    pc_timer_t bob_timer;
+    uint64_t   block_latch;
+    uint64_t   bob_period;
+    uint32_t   frames;
+
+    FILE *logf;
+    FILE *tracef;
+
+    float   out[MST_BLOCK * 4];
+    int16_t ring[MST_BLOCK * 8 * 2];
+    int     ring_rd, ring_n;
+    int16_t last[2];
+
+    int32_t buffer[SOUNDBUFLEN * 2];
+    int     pos;
+} maestro_t;
+
+/* ------------------------------------------------------------------ */
+/* Host side of the chip model                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+host_mem_read(void *priv, uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->pci_regs[0x04] & PCI_COMMAND_L_BM)
+        dma_bm_read(addr, buf, len, 4);
+    else
+        memset(buf, 0, len);
+}
+
+static void
+host_mem_write(void *priv, uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->pci_regs[0x04] & PCI_COMMAND_L_BM)
+        dma_bm_write(addr, buf, len, 4);
+}
+
+static void
+host_set_irq(void *priv, int level)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    if (level)
+        pci_set_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
+    else
+        pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
+}
+
+static void
+host_timer_arm(void *priv, double period_us)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    timer_disable(&dev->bob_timer);
+    dev->bob_period = (period_us > 0.0) ? (uint64_t) ((double) TIMER_USEC * period_us) : 0;
+    if (dev->bob_period)
+        timer_set_delay_u64(&dev->bob_timer, dev->bob_period);
+}
+
+static uint16_t
+host_codec_read(void *priv, int codec, uint8_t reg)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    /* No second codec yet: the secondary AC-link reads as unconnected. */
+    if (codec || !dev->codec)
+        return 0xffff;
+    return ac97_codec_readw(dev->codec, reg);
+}
+
+static void
+host_codec_write(void *priv, int codec, uint8_t reg, uint16_t val)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->logf) {
+        fprintf(dev->logf, "Maestro: [%9.3f] codec%d %02x <- %04x\n", (double) dev->frames / MST_RATE, codec, reg, val);
+        fflush(dev->logf);
+    }
+    if (!codec && dev->codec)
+        ac97_codec_writew(dev->codec, reg, val);
+}
+
+static void
+host_log(void *priv, const char *msg)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->logf) {
+        fputs(msg, dev->logf);
+        fflush(dev->logf);
+    }
+}
+
+static void
+maestro_bob_timer(void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->bob_period)
+        timer_advance_u64(&dev->bob_timer, dev->bob_period);
+    mst_timer_expired(dev->chip);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sound output                                                        */
+/* ------------------------------------------------------------------ */
+
+static inline int16_t
+to_s16(float v)
+{
+    int s = (int) lrintf(v * 32768.0f);
+    return (s > 32767) ? 32767 : ((s < -32768) ? -32768 : s);
+}
+
+static void
+maestro_update(maestro_t *dev)
+{
+    for (; dev->pos < sound_pos_global; dev->pos++) {
+        if (dev->ring_n > 0) {
+            dev->last[0] = dev->ring[dev->ring_rd * 2];
+            dev->last[1] = dev->ring[dev->ring_rd * 2 + 1];
+            dev->ring_rd = (dev->ring_rd + 1) % (MST_BLOCK * 8);
+            dev->ring_n--;
+        }
+        dev->buffer[dev->pos * 2]     = dev->last[0];
+        dev->buffer[dev->pos * 2 + 1] = dev->last[1];
+    }
+}
+
+static void
+maestro_block(void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+    int        ml = 32767, mr = 32767, pl = 32767, pr = 32767;
+
+    timer_advance_u64(&dev->block_timer, dev->block_latch);
+
+    maestro_update(dev);
+    mst_run_block(dev->chip, dev->out);
+    dev->frames += MST_BLOCK;
+
+    if (dev->codec) {
+        ac97_codec_getattn(dev->codec, 0x02, &ml, &mr);
+        ac97_codec_getattn(dev->codec, 0x18, &pl, &pr);
+    }
+    float gl = (float) ml * (float) pl / (32768.0f * 32768.0f);
+    float gr = (float) mr * (float) pr / (32768.0f * 32768.0f);
+    /* The MX400's rear jacks come from a separate DAC fed digitally, not
+       through the AC'97 codec; only the master volume is applied to them
+       here, an approximation. */
+    float rl = dev->rear_mix ? (float) ml / 32768.0f : 0.0f;
+    float rr = dev->rear_mix ? (float) mr / 32768.0f : 0.0f;
+
+    for (int n = 0; n < MST_BLOCK; n++) {
+        float l = dev->out[n * 4 + 0], r = dev->out[n * 4 + 1];
+        l = ((l > 1.0f) ? 1.0f : ((l < -1.0f) ? -1.0f : l)) * gl;
+        r = ((r > 1.0f) ? 1.0f : ((r < -1.0f) ? -1.0f : r)) * gr;
+        if (dev->rear_mix) {
+            /* rear pair summed in after each output saturates on its own;
+               in four-speaker mode Sensaura sends rear-hemisphere sounds to
+               the rear pair rather than duplicating the front */
+            float bl = dev->out[n * 4 + 2], br = dev->out[n * 4 + 3];
+            bl = (bl > 1.0f) ? 1.0f : ((bl < -1.0f) ? -1.0f : bl);
+            br = (br > 1.0f) ? 1.0f : ((br < -1.0f) ? -1.0f : br);
+            l += bl * rl;
+            r += br * rr;
+        }
+        int w = (dev->ring_rd + dev->ring_n) % (MST_BLOCK * 8);
+        if (dev->ring_n >= MST_BLOCK * 8) { /* consumer stalled: drop the oldest */
+            dev->ring_rd = (dev->ring_rd + 1) % (MST_BLOCK * 8);
+            dev->ring_n--;
+            w = (dev->ring_rd + dev->ring_n) % (MST_BLOCK * 8);
+        }
+        dev->ring[w * 2]     = to_s16(l);
+        dev->ring[w * 2 + 1] = to_s16(r);
+        dev->ring_n++;
+    }
+}
+
+static void
+maestro_get_buffer(int32_t *buffer, uint16_t len, void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    maestro_update(dev);
+    for (int c = 0; c < (int) len * 2; c++)
+        buffer[c] += dev->buffer[c];
+    dev->pos = 0;
+}
+
+/* CD audio comes into the codec's analog CD input and is mixed there:
+   the codec's CD (0x12) and master (0x02) volumes apply. */
+static void
+maestro_filter_cd_audio(int channel, double *buffer, void *priv)
+{
+    const maestro_t *dev = (const maestro_t *) priv;
+    int              cl = 0, cr = 0, ml = 0, mr = 0;
+
+    if (!dev->codec) {
+        *buffer = 0.0;
+        return;
+    }
+    ac97_codec_getattn(dev->codec, 0x12, &cl, &cr);
+    ac97_codec_getattn(dev->codec, 0x02, &ml, &mr);
+    *buffer *= channel ? ((double) cr * mr / (32768.0 * 32768.0)) : ((double) cl * ml / (32768.0 * 32768.0));
+}
+
+/* ------------------------------------------------------------------ */
+/* I/O BAR                                                             */
+/* ------------------------------------------------------------------ */
+
+static double
+trace_time(const maestro_t *dev)
+{
+    return (double) dev->frames / MST_RATE;
+}
+
+static uint32_t
+tr_read(maestro_t *dev, uint16_t port, int len)
+{
+    uint32_t v = mst_io_read(dev->chip, port - dev->io_mapped, len);
+
+    if (dev->tracef)
+        fprintf(dev->tracef, "%11.6f  R%d +%02x %0*x\n", trace_time(dev), len, port - dev->io_mapped, len * 2, v);
+    return v;
+}
+
+static void
+tr_write(maestro_t *dev, uint16_t port, uint32_t val, int len)
+{
+    if (dev->tracef)
+        fprintf(dev->tracef, "%11.6f  W%d +%02x %0*x\n", trace_time(dev), len, port - dev->io_mapped, len * 2, val);
+    mst_io_write(dev->chip, port - dev->io_mapped, val, len);
+}
+
+static uint8_t  maestro_inb(uint16_t p, void *priv) { return tr_read((maestro_t *) priv, p, 1); }
+static uint16_t maestro_inw(uint16_t p, void *priv) { return tr_read((maestro_t *) priv, p, 2); }
+static uint32_t maestro_inl(uint16_t p, void *priv) { return tr_read((maestro_t *) priv, p, 4); }
+static void     maestro_outb(uint16_t p, uint8_t v, void *priv) { tr_write((maestro_t *) priv, p, v, 1); }
+static void     maestro_outw(uint16_t p, uint16_t v, void *priv) { tr_write((maestro_t *) priv, p, v, 2); }
+static void     maestro_outl(uint16_t p, uint32_t v, void *priv) { tr_write((maestro_t *) priv, p, v, 4); }
+
+static void
+maestro_remap(maestro_t *dev)
+{
+    if (dev->io_mapped) {
+        io_removehandler(dev->io_mapped, MST_IO_SIZE,
+                         maestro_inb, maestro_inw, maestro_inl,
+                         maestro_outb, maestro_outw, maestro_outl, dev);
+        dev->io_mapped = 0;
+    }
+    if ((dev->pci_regs[0x04] & PCI_COMMAND_IO) && dev->bar0) {
+        io_sethandler(dev->bar0, MST_IO_SIZE,
+                      maestro_inb, maestro_inw, maestro_inl,
+                      maestro_outb, maestro_outw, maestro_outl, dev);
+        dev->io_mapped = dev->bar0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* PCI configuration                                                   */
+/* ------------------------------------------------------------------ */
+
+static uint8_t
+maestro_pci_read(int func, int addr, UNUSED(int len), void *priv)
+{
+    const maestro_t *dev = (maestro_t *) priv;
+
+    if (func)
+        return 0xff;
+
+    switch (addr) {
+        case 0x10 ... 0x13:
+            return (uint8_t) (((uint32_t) dev->bar0 | 1) >> ((addr & 3) * 8));
+        default:
+            return dev->pci_regs[addr & 0xff];
+    }
+}
+
+static void
+maestro_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+    uint32_t   sh  = (addr & 3) * 8;
+
+    if (func)
+        return;
+
+    switch (addr) {
+        case 0x04:
+            dev->pci_regs[0x04] = val & (PCI_COMMAND_IO | PCI_COMMAND_L_BM | 0x40);
+            maestro_remap(dev);
+            break;
+        case 0x05:
+            dev->pci_regs[0x05] = val & 0x01;
+            break;
+        case 0x07:
+            dev->pci_regs[0x07] &= ~(val & 0xf9);
+            break;
+        case 0x0c:
+        case 0x0d:
+        case 0x3c:
+            dev->pci_regs[addr] = val;
+            break;
+        case 0x10 ... 0x11:
+            dev->bar0 = (dev->bar0 & ~(0xffu << sh)) | ((uint32_t) val << sh);
+            dev->bar0 &= ~(MST_IO_SIZE - 1);
+            maestro_remap(dev);
+            break;
+        case 0x2c ... 0x2f:
+            /* subsystem IDs: writable while Configuration A bit 0 is set */
+            if (dev->pci_regs[0x50] & 0x01)
+                dev->pci_regs[addr] = val;
+            break;
+        case 0x40 ... 0x41: /* legacy audio control */
+        case 0x50 ... 0x53: /* configuration A, B */
+        case 0x54 ... 0x57: /* ACPI control A, B */
+        case 0x58 ... 0x59: /* user configuration A */
+        case 0x60 ... 0x61: /* distributed DMA */
+            dev->pci_regs[addr] = val;
+            break;
+        case 0xc4: /* power state */
+            if (((dev->pci_regs[0xc4] & 3) == 3) && !(val & 3))
+                mst_reset(dev->chip);
+            dev->pci_regs[0xc4] = val & 0x03;
+            break;
+        default:
+            break;
+    }
+}
+
+static void
+maestro_pci_init_regs(maestro_t *dev)
+{
+    uint16_t sv = (dev->model == MST_MODEL_MX400) ? 0x1092 : MST_VENDOR;
+    uint16_t sd = (dev->model == MST_MODEL_MX400) ? 0x4000 : MST_DEVICE;
+
+    memset(dev->pci_regs, 0, sizeof(dev->pci_regs));
+    dev->pci_regs[0x00] = MST_VENDOR & 0xff;
+    dev->pci_regs[0x01] = MST_VENDOR >> 8;
+    dev->pci_regs[0x02] = MST_DEVICE & 0xff;
+    dev->pci_regs[0x03] = MST_DEVICE >> 8;
+    dev->pci_regs[0x06] = 0x10; /* capability list */
+    dev->pci_regs[0x07] = 0x02; /* DEVSEL medium */
+    dev->pci_regs[0x08] = MST_REVISION;
+    dev->pci_regs[0x0a] = 0x01; /* multimedia audio */
+    dev->pci_regs[0x0b] = 0x04;
+    dev->pci_regs[0x2c] = sv & 0xff;
+    dev->pci_regs[0x2d] = sv >> 8;
+    dev->pci_regs[0x2e] = sd & 0xff;
+    dev->pci_regs[0x2f] = sd >> 8;
+    dev->pci_regs[0x34] = 0xc0;
+    dev->pci_regs[0x3d] = PCI_INTA;
+    dev->pci_regs[0x3e] = 0x02; /* MIN_GNT */
+    dev->pci_regs[0x3f] = 0x18; /* MAX_LAT */
+    /* legacy audio control: legacy audio disabled, every decode enabled,
+       SB IRQ 5, DMA 1, MIDI IRQ field 010 (data sheet defaults) */
+    dev->pci_regs[0x40] = 0x7f;
+    dev->pci_regs[0x41] = 0x90;
+    /* power management capability, PCI PM 1.0 (C2h = 7622h) */
+    dev->pci_regs[0xc0] = 0x01;
+    dev->pci_regs[0xc1] = 0x00;
+    dev->pci_regs[0xc2] = 0x22;
+    dev->pci_regs[0xc3] = 0x76;
+    dev->bar0           = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Device                                                              */
+/* ------------------------------------------------------------------ */
+
+static void
+maestro_speed_changed(void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    dev->block_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 * MST_BLOCK / (double) MST_RATE));
+}
+
+static void
+maestro_reset(void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    mst_reset(dev->chip);
+    if (dev->codec)
+        ac97_codec_reset(dev->codec);
+}
+
+static void *
+maestro_init(const device_t *info)
+{
+    maestro_t *dev = calloc(1, sizeof(maestro_t));
+    mst_host_t host;
+
+    dev->model    = info->local;
+    dev->rear_mix = device_get_config_int("rear_mix");
+
+    if (device_get_config_int("log")) {
+        char fn[1024];
+        path_append_filename(fn, usr_path, "maestro.log");
+        dev->logf = plat_fopen(fn, "w");
+        if (dev->logf) {
+            fprintf(dev->logf, "Maestro: %s added, diagnostic log on\n", info->name);
+            fflush(dev->logf);
+        }
+    }
+    if (device_get_config_int("trace")) {
+        char fn[1024];
+        path_append_filename(fn, usr_path, "maestro-trace.txt");
+        dev->tracef = plat_fopen(fn, "w");
+    }
+
+    memset(&host, 0, sizeof(host));
+    host.priv        = dev;
+    host.mem_read    = host_mem_read;
+    host.mem_write   = host_mem_write;
+    host.set_irq     = host_set_irq;
+    host.timer_arm   = host_timer_arm;
+    host.codec_read  = host_codec_read;
+    host.codec_write = host_codec_write;
+    host.log         = host_log;
+
+    timer_add(&dev->bob_timer, maestro_bob_timer, dev, 0);
+
+    dev->chip = mst_create(&host);
+    mst_set_dsp_ack(dev->chip, device_get_config_int("dsp_ack"));
+
+    maestro_pci_init_regs(dev);
+    pci_add_card(PCI_ADD_NORMAL, maestro_pci_read, maestro_pci_write, dev, &dev->pci_slot);
+
+    /* ESS's reference design carries its own ES1918 codec, which 86Box
+       does not have; the AK4540 that ESS also paired with the Maestro-2
+       stands in. The MX400 carries an ESS ES1921S, which identifies itself
+       as a SigmaTel STAC9721/23 (vendor ID 83847609h, read from a real
+       card), so the STAC9721 model is the real thing there. */
+    ac97_codec       = &dev->codec;
+    ac97_codec_count = 1;
+    ac97_codec_id    = 0;
+    device_add((dev->model == MST_MODEL_MX400) ? &stac9721_device : &ak4540_device);
+
+    sound_add_handler(maestro_get_buffer, dev);
+    sound_set_cd_audio_filter(maestro_filter_cd_audio, dev);
+
+    maestro_speed_changed(dev);
+    timer_add(&dev->block_timer, maestro_block, dev, 1);
+    timer_set_delay_u64(&dev->block_timer, dev->block_latch);
+
+    return dev;
+}
+
+static void
+maestro_close(void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    mst_destroy(dev->chip);
+    if (dev->logf)
+        fclose(dev->logf);
+    if (dev->tracef)
+        fclose(dev->tracef);
+    free(dev);
+}
+
+static const device_config_t maestro_config[] = {
+    // clang-format off
+    {
+        .name           = "dsp_ack",
+        .description    = "Answer DSP kernel status (experimental)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "rear_mix",
+        .description    = "Mix rear channels into the stereo output",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "log",
+        .description    = "Write diagnostic log (maestro.log in the machine folder)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "trace",
+        .description    = "Write register trace (maestro-trace.txt; large)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t ess_maestro2e_device = {
+    .name          = "ESS Maestro-2E (ES1978)",
+    .internal_name = "ess_maestro2e",
+    .flags         = DEVICE_PCI,
+    .local         = MST_MODEL_ESS,
+    .init          = maestro_init,
+    .close         = maestro_close,
+    .reset         = maestro_reset,
+    .available     = NULL,
+    .speed_changed = maestro_speed_changed,
+    .force_redraw  = NULL,
+    .config        = maestro_config
+};
+
+const device_t mx400_device = {
+    .name          = "Diamond Monster Sound MX400 (ESS Canyon3D)",
+    .internal_name = "mx400",
+    .flags         = DEVICE_PCI,
+    .local         = MST_MODEL_MX400,
+    .init          = maestro_init,
+    .close         = maestro_close,
+    .reset         = maestro_reset,
+    .available     = NULL,
+    .speed_changed = maestro_speed_changed,
+    .force_redraw  = NULL,
+    .config        = maestro_config
+};

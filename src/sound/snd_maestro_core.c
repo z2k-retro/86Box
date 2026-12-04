@@ -1,0 +1,942 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          ESS Maestro-2E (ES1978) chip model: the I/O register file, the
+ *          wave processor's 64 channels ("APUs") as sample players, the
+ *          WaveCache address mapping, the "Bob" interrupt timer, the AC'97
+ *          link and the ASSP's memory ports.
+ *
+ *          Sources: the Maestro-2 and Maestro-2E data sheets; ESS's own
+ *          Maestro-2 bring-up program (APU.C, WAVCACHE.C, PTPLAY.C,
+ *          PTSBINIT.C), which gives the channel register fields; and the
+ *          Linux es1968 driver.
+ *
+ *          Not modelled yet: the ASSP (its programs are loaded and kept,
+ *          but not run), the wave processor's other channel modes (delay
+ *          lines, input mixer, rate converter, wavetable, filters,
+ *          envelopes), recording, the second codec and S/PDIF, and the
+ *          legacy Sound Blaster / FM paths.
+ *
+ *          Calibrated against a real MX400: amplitude steps of 1/16 octave,
+ *          square-root pan law, linear interpolation (also what the Windows
+ *          DirectSound path uses). Still assumed: 0xd0 with the 6 dB bit
+ *          set is unity (ESS's test program and Linux use that setting).
+ *
+ * Authors: Z2k Retro and contributors.
+ *
+ *          Copyright 2026 Z2k Retro.
+ */
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "snd_maestro_core.h"
+
+/* I/O register offsets */
+#define IO_IDR_DATA      0x00
+#define IO_IDR_INDEX     0x02
+#define IO_WP_IRQ        0x04 /* "DSP interrupt status": bit 0 = wave processor timer */
+#define IO_SAMPLE_COUNT  0x06
+#define IO_WC_INDEX      0x10
+#define IO_WC_DATA       0x12
+#define IO_WC_CONTROL    0x14
+#define IO_HOST_IRQ_CTRL 0x18
+#define IO_HOST_IRQ_STAT 0x1a
+#define IO_AC97_CMD      0x30
+#define IO_AC97_DATA     0x32
+#define IO_RB_DEST       0x34
+#define IO_RB_CTRL_A     0x36
+#define IO_RB_CTRL_B     0x38
+#define IO_SDO_DEST      0x3a
+#define IO_SDI_DEST      0x3c
+#define IO_GPIO_DATA     0x60
+#define IO_GPIO_MASK     0x64
+#define IO_GPIO_DIR      0x68
+#define IO_ASSP_INDEX    0x80
+#define IO_ASSP_MEMSEL   0x82
+#define IO_ASSP_DATA     0x84
+#define IO_ASSP_CTRL_A   0xa2
+#define IO_ASSP_CTRL_B   0xa4
+#define IO_ASSP_CTRL_C   0xa6
+#define IO_ASSP_HOSTW_IX 0xa8
+#define IO_ASSP_HOSTW_DA 0xaa
+#define IO_ASSP_HOST_IRQ 0xac
+
+/* Host interrupt control (0x18) and status (0x1a) */
+#define HIRQ_RESET_MAESTRO 0x8000
+#define HIRQ_RESET_DS      0x4000
+#define HIRQ_SOURCES       0x57 /* SB, MPU-401, DirectSound, ASSP, HW volume */
+#define HSTAT_DS           0x04
+#define HSTAT_ASSP         0x10
+
+/* Indexed data registers (IDR) behind 0x02/0x00 */
+#define IDR_APU_DATA  0x00
+#define IDR_CRAM_PTR  0x01
+#define IDR_TIMER     0x06
+#define IDR_BOB_EN    0x11
+#define IDR_BOB_START 0x17
+#define NR_IDRS       0x20
+
+/* APU modes (register 0 bits 7-4) */
+#define APU_OFF           0x0
+#define APU_16BIT_LINEAR  0x1
+#define APU_16BIT_STEREO  0x2
+#define APU_8BIT_LINEAR   0x3
+#define APU_8BIT_STEREO   0x4
+#define APU_DIGITAL_DELAY 0x6
+#define APU_INPUT_MIXER   0x9
+#define APU_DMA_ENABLE    0x4000
+
+/* WaveCache indexed registers */
+#define WC_REGS        0x200
+#define WC_WTBAR(n)    (0x1f0 + (n)) /* wavetable base address 0-11 */
+#define WC_PCMBAR(n)   (0x1fc + (n)) /* PCM base address 0-3 */
+#define WC_CH_8BIT     0x0004
+#define WC_CH_STEREO   0x0002
+#define WC_CH_DECR     0x0001
+
+/* ASSP memory spaces as selected by index bits 17-16 */
+#define ASSP_SPACE_PROG 2
+#define ASSP_SPACE_DATA 3
+
+#define CACHE_LINE 64
+
+/* Wave processor data buses (submix "registers"), numbered as the Windows
+   driver's source/sink names and measured on a real MX400 with host pokes
+   (Dec 2026). Submix group g owns buses 4g..4g+3, which a player reaches
+   through its polar pan: 4g front right, 4g+1 front left, 4g+2 rear right,
+   4g+3 rear left. 04h/05h ("DAC Out R/L") are group 1's front pair and feed
+   the front DAC; group 7's buses feed the rear outputs (1Dh rear left, 1Fh
+   rear right on the MX400). 20h-23h main outs, 24h-27h effect sends and
+   28h-2Fh inputs are not produced yet. */
+#define NR_BUSES        64
+#define BUS_DAC_R       0x04
+#define BUS_DAC_L       0x05
+#define BUS_REAR_L      0x1d
+#define BUS_REAR_R      0x1f
+#define BUS_FX_SEND     0x24
+
+/* Bus readers (delay lines, input mixers): measured on the MX400, a delay APU
+   at amplitude D0h with the 6 dB bit copies its source bus 12.5 dB down
+   (flat 50 Hz-20 kHz) and 6 samples late, whatever its buffer registers say
+   (loop length, reg 8 low byte and reg 1 changed nothing). The driver runs
+   its copies at F0h, i.e. about unity. One frame of the latency comes from
+   the bus double buffer. */
+#define BUS_READ_GAIN   0.2371f
+#define BUS_READ_DELAY  5
+
+typedef struct apu_rt_t {
+    uint32_t frac;       /* position fraction, 16 bits */
+    int      running;
+    float    dly[8];     /* bus readers: fixed pipeline latency */
+    int      dly_pos;
+    uint32_t line_addr;  /* guest address of the cached line */
+    int      line_valid;
+    uint8_t  line[CACHE_LINE];
+} apu_rt_t;
+
+struct mst_chip_t {
+    mst_host_t host;
+
+    uint8_t  io[MST_IO_SIZE]; /* plain storage for registers without behaviour */
+    uint16_t idr[NR_IDRS];
+    uint16_t idr_index;
+    uint16_t apu[MST_NR_APUS][16];
+    apu_rt_t rt[MST_NR_APUS];
+
+    uint16_t wc[WC_REGS];
+    uint16_t wc_index;
+    uint16_t wc_control;
+
+    uint16_t host_irq_ctrl;
+    uint8_t  host_irq_stat;
+    uint16_t wp_irq;
+    uint16_t sample_count;
+    int      irq_level;
+
+    uint16_t ac97_data;
+
+    uint16_t gpio_data, gpio_mask, gpio_dir;
+
+    uint32_t assp_index; /* word address in bits 15-0, space in bits 17-16 */
+    uint16_t assp_prog[0x10000];
+    uint16_t assp_data[0x10000];
+    uint8_t  assp_host_irq;
+
+    double   bob_period_us;
+
+    float    bus[2][NR_BUSES]; /* submix buses: [cur ^ 1] holds the last frame */
+    int      bus_cur;
+
+    int      dsp_ack;    /* stand-in for the DSP kernel's "done" flags */
+};
+
+static void
+mst_log(mst_chip_t *c, const char *fmt, ...)
+{
+    char    buf[512];
+    va_list ap;
+
+    if (!c->host.log)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    c->host.log(c->host.priv, buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* Interrupts and the Bob timer                                        */
+/* ------------------------------------------------------------------ */
+
+static void
+update_irq(mst_chip_t *c)
+{
+    int level = !!(c->host_irq_stat & c->host_irq_ctrl & HIRQ_SOURCES);
+
+    if (level != c->irq_level) {
+        c->irq_level = level;
+        if (c->host.set_irq)
+            c->host.set_irq(c->host.priv, level);
+    }
+}
+
+/* IDR 6: bits 9-5 prescaler, bits 4-0 divider; rate = 49.152 MHz >>
+   (prescaler + 9) / (divider + 1). Runs while IDR 0x11 and 0x17 bit 0 are
+   both set (Linux es1968 bob_start/bob_stop; ESS PTPLAY.C). */
+static void
+update_bob(mst_chip_t *c)
+{
+    double period = 0.0;
+
+    if ((c->idr[IDR_BOB_EN] & 1) && (c->idr[IDR_BOB_START] & 1)) {
+        int    prescale = (c->idr[IDR_TIMER] >> 5) & 0x1f;
+        int    divide   = c->idr[IDR_TIMER] & 0x1f;
+        double rate     = (49152000.0 / (double) (1u << (prescale + 9))) / (double) (divide + 1);
+        if (rate > 0.0)
+            period = 1000000.0 / rate;
+    }
+    if (period != c->bob_period_us) {
+        c->bob_period_us = period;
+        if (c->host.timer_arm)
+            c->host.timer_arm(c->host.priv, period);
+        mst_log(c, "Maestro: Bob timer %s (IDR6 %04x, %.1f Hz)\n",
+                period > 0.0 ? "on" : "off", c->idr[IDR_TIMER], period > 0.0 ? 1000000.0 / period : 0.0);
+    }
+}
+
+void
+mst_timer_expired(mst_chip_t *c)
+{
+    c->wp_irq |= 1;
+    if (c->host_irq_ctrl & HSTAT_DS) /* DSIE */
+        c->host_irq_stat |= HSTAT_DS;
+    update_irq(c);
+}
+
+void
+mst_ext_irq(mst_chip_t *c, uint8_t bits, int set)
+{
+    if (set)
+        c->host_irq_stat |= bits;
+    else
+        c->host_irq_stat &= ~bits;
+    update_irq(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* APUs                                                                */
+/* ------------------------------------------------------------------ */
+
+static void
+apu_stop_all(mst_chip_t *c)
+{
+    for (int i = 0; i < MST_NR_APUS; i++) {
+        c->rt[i].running    = 0;
+        c->rt[i].line_valid = 0;
+        memset(c->rt[i].dly, 0, sizeof(c->rt[i].dly));
+        c->rt[i].dly_pos = 0;
+    }
+    memset(c->bus, 0, sizeof(c->bus));
+    c->bus_cur = 0;
+}
+
+static void
+apu_write(mst_chip_t *c, int ch, int reg, uint16_t val)
+{
+    uint16_t old = c->apu[ch][reg];
+
+    c->apu[ch][reg] = val;
+    if (reg == 0) {
+        int om = (old >> 4) & 0xf, nm = (val >> 4) & 0xf;
+        if (nm != om) {
+            c->rt[ch].frac       = 0;
+            c->rt[ch].line_valid = 0;
+            c->rt[ch].running    = (nm != APU_OFF);
+        }
+    } else if (reg == 4 || reg == 5)
+        c->rt[ch].line_valid = 0;
+}
+
+/* WaveCache: wave processor word address (24 bits) to guest byte address.
+   Bit 22 set: system memory through the four PCM base registers, selected
+   by bits 22-21, 21-bit word offset (data sheet table 6). Otherwise the
+   wavetable through the twelve wavetable base registers (table 5). */
+static uint32_t
+wc_map(const mst_chip_t *c, uint32_t wa)
+{
+    if (wa & 0x400000) {
+        uint32_t bar = c->wc[WC_PCMBAR((wa >> 21) & 3)];
+        return (((uint32_t) bar << 12) + ((wa & 0x1fffff) << 1)) & 0x0fffffff;
+    } else {
+        int      m   = 14 + ((c->wc_control >> 5) & 3);
+        uint32_t top = (wa >> (m + 1)) & 0xf;
+        uint32_t bar, off;
+        if (top < 8) {
+            bar = c->wc[WC_WTBAR(top)];
+            off = wa & ((1u << (m + 1)) - 1);
+        } else {
+            bar = c->wc[WC_WTBAR(8 + ((top >> 1) & 3))];
+            off = wa & ((1u << (m + 2)) - 1);
+        }
+        return (((uint32_t) bar << 12) + (off << 1)) & 0x0fffffff;
+    }
+}
+
+static uint8_t
+fetch_byte(mst_chip_t *c, int ch, uint32_t addr)
+{
+    apu_rt_t *rt   = &c->rt[ch];
+    uint32_t  line = addr & ~(uint32_t) (CACHE_LINE - 1);
+
+    if (!rt->line_valid || rt->line_addr != line) {
+        if (c->host.mem_read)
+            c->host.mem_read(c->host.priv, line, rt->line, CACHE_LINE);
+        else
+            memset(rt->line, 0, CACHE_LINE);
+        rt->line_addr  = line;
+        rt->line_valid = 1;
+    }
+    return rt->line[addr & (CACHE_LINE - 1)];
+}
+
+/* One sample of channel ch at wave address wa (APU address units), as a
+   float in -1..1. */
+static float
+fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
+{
+    uint16_t wcc   = c->wc[(ch << 3) & (WC_REGS - 1)];
+    int      right = (wa >> 23) & 1;
+    uint32_t addr;
+
+    switch (mode) {
+        case APU_16BIT_LINEAR:
+            addr = wc_map(c, wa & 0x7fffff);
+            break;
+        case APU_16BIT_STEREO: {
+            /* addresses count frames; the WaveCache doubles them, after
+               which bit 22 is the system-memory bit and bit 23 marks the
+               paired right channel, which takes the second word (the driver
+               shifts its word address right by one: Linux es1968) */
+            uint32_t eff = (wa << 1) & 0xffffff;
+            right        = (eff >> 23) & 1;
+            addr         = wc_map(c, eff & 0x7fffff) + (right ? 2 : 0);
+            break;
+        }
+        case APU_8BIT_LINEAR:
+            /* addresses count words, two samples each */
+            addr = wc_map(c, wa & 0x7fffff) + (sub & 1);
+            break;
+        case APU_8BIT_STEREO:
+            addr = wc_map(c, wa & 0x7fffff) + right;
+            break;
+        default:
+            return 0.0f;
+    }
+
+    if (mode == APU_8BIT_LINEAR || mode == APU_8BIT_STEREO) {
+        uint8_t b = fetch_byte(c, ch, addr);
+        if (wcc & WC_CH_8BIT)
+            b ^= 0x80; /* unsigned samples: the MSB is toggled */
+        return (float) (int8_t) b / 128.0f;
+    } else {
+        uint16_t w = fetch_byte(c, ch, addr) | (fetch_byte(c, ch, addr + 1) << 8);
+        return (float) (int16_t) w / 32768.0f;
+    }
+}
+
+/* Gain from the channel's "amplitude now" (register 9 bits 15-8) and the
+   6 dB bit (register 2 bit 4). 0xd0 with 6 dB is taken as unity: ESS's
+   PTPLAY.C and Linux use exactly that for both a centred mono channel and
+   a hard-panned stereo pair. Measured on a real MX400 (Dec 2026, Windows
+   driver stepping DirectSound volume): each step is 1/16 of an octave
+   (0.376 dB). DD/D1/C1/AB/8E gave 0/-4.5/-10.5/-18.6/-27.4 dB. */
+static float
+apu_gain(const mst_chip_t *c, int ch)
+{
+    int   amp = c->apu[ch][9] >> 8;
+    float g   = 0.5f * exp2f((float) (amp - 0xd0) / 16.0f);
+
+    if (c->apu[ch][2] & 0x0010)
+        g *= 2.0f;
+    return g;
+}
+
+/* Polar pan (register 10 bits 5-0) is an angle round the listener in 64
+   steps: 00h front right, 08h front centre, 10h front left, 18h left, 20h
+   rear left, 28h rear centre, 30h rear right, 38h right. Measured on a real
+   MX400 with host pokes (Dec 2026).
+
+   Direct output (submix off) folds the circle onto two speakers: the left
+   weight rises 00h-10h, stays 1 to 20h, falls to 0 at 30h. Square-root
+   (constant power) law: centre -2.8 dB per side, 0Ch/04h -1.2 and -6.2 dB.
+
+   Submix mode pans between the four buses of the group, each at its own
+   angle (front right 00h, front left 10h, rear left 20h, rear right 30h),
+   with the same law between neighbours: 08h feeds both front buses at
+   -3 dB, 18h front left and rear left at -3 dB, 28h both rear buses. */
+static void
+apu_pan_direct(const mst_chip_t *c, int ch, float *l, float *r)
+{
+    int   p = c->apu[ch][10] & 0x3f;
+    float w;
+
+    if (p <= 0x10)
+        w = (float) p / 16.0f;
+    else if (p <= 0x20)
+        w = 1.0f;
+    else if (p <= 0x30)
+        w = 1.0f - (float) (p - 0x20) / 16.0f;
+    else
+        w = 0.0f;
+    *l = sqrtf(w);
+    *r = sqrtf(1.0f - w);
+}
+
+/* gains for buses 4g + {0: front right, 1: front left, 2: rear right, 3: rear left} */
+static void
+apu_pan_submix(const mst_chip_t *c, int ch, float g[4])
+{
+    static const int spk_bus[4] = { 0, 1, 3, 2 }; /* speakers at 00h, 10h, 20h, 30h */
+    int   p   = c->apu[ch][10] & 0x3f;
+    int   seg = p >> 4;
+    float x   = (float) (p & 15) / 16.0f;
+
+    g[0] = g[1] = g[2] = g[3] = 0.0f;
+    g[spk_bus[seg]]           = sqrtf(1.0f - x);
+    g[spk_bus[(seg + 1) & 3]] = sqrtf(x);
+}
+
+/* Advance a channel by one address unit, looping at the end register:
+   address (24 bits: register 4 bits 15-8, register 5) runs up to the end
+   (register 6, low 16 bits) and then steps back by the loop length
+   (register 7). */
+static uint32_t
+apu_addr(const mst_chip_t *c, int ch)
+{
+    return ((uint32_t) (c->apu[ch][4] >> 8) << 16) | c->apu[ch][5];
+}
+
+static void
+apu_set_addr(mst_chip_t *c, int ch, uint32_t a)
+{
+    c->apu[ch][4] = (c->apu[ch][4] & 0x00ff) | (((a >> 16) & 0xff) << 8);
+    c->apu[ch][5] = a & 0xffff;
+}
+
+static uint32_t
+apu_next(const mst_chip_t *c, int ch, uint32_t a)
+{
+    a = (a + 1) & 0xffffff;
+    if ((a & 0xffff) == c->apu[ch][6])
+        a = (a - c->apu[ch][7]) & 0xffffff;
+    return a;
+}
+
+/* One output sample of channel ch, before gain and routing; advances it. */
+static float
+apu_sample(mst_chip_t *c, int ch, const float *prev)
+{
+    apu_rt_t *rt   = &c->rt[ch];
+    int       mode = (c->apu[ch][0] >> 4) & 0xf;
+
+    if (mode == APU_DIGITAL_DELAY || mode == APU_INPUT_MIXER) {
+        float in = prev[c->apu[ch][11] & 0x3f];
+        if (mode == APU_INPUT_MIXER)
+            in += prev[(c->apu[ch][11] >> 8) & 0x3f];
+        float out              = rt->dly[rt->dly_pos];
+        rt->dly[rt->dly_pos]   = in * BUS_READ_GAIN;
+        rt->dly_pos            = (rt->dly_pos + 1) % BUS_READ_DELAY;
+        return out;
+    }
+
+    if (!(c->apu[ch][0] & APU_DMA_ENABLE))
+        return 0.0f;
+    if (mode < APU_16BIT_LINEAR || mode > APU_8BIT_STEREO)
+        return 0.0f;
+
+    uint32_t step = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8); /* 8.16 */
+    uint32_t a    = apu_addr(c, ch);
+    float    s0, s1, f;
+
+    if (mode == APU_8BIT_LINEAR) {
+        /* two samples per address unit: sample position = 2 * address */
+        uint32_t half = rt->frac >> 15; /* which byte of the word */
+        uint32_t a1   = half ? apu_next(c, ch, a) : a;
+        s0            = fetch_sample(c, ch, mode, a, (int) half);
+        s1            = fetch_sample(c, ch, mode, a1, (int) !half);
+        f             = (float) (rt->frac & 0x7fff) / 32768.0f;
+    } else {
+        s0 = fetch_sample(c, ch, mode, a, 0);
+        s1 = fetch_sample(c, ch, mode, apu_next(c, ch, a), 0);
+        f  = (float) rt->frac / 65536.0f;
+    }
+
+    rt->frac += step;
+    for (uint32_t k = rt->frac >> 16; k; k--)
+        a = apu_next(c, ch, a);
+    rt->frac &= 0xffff;
+    apu_set_addr(c, ch, a);
+
+    return s0 + (s1 - s0) * f;
+}
+
+/* Ring bus destination (0x34): bits 6-4 DirectSound destination, 2-0 ASSP
+   destination; 1 = DAC (data sheet; Linux writes 0xc090). */
+#define RB_DEST_DAC 1
+
+void
+mst_run_block(mst_chip_t *c, float *out)
+{
+    uint16_t rbdest    = c->io[IO_RB_DEST] | (c->io[IO_RB_DEST + 1] << 8);
+    int      ds_to_dac = ((rbdest >> 4) & 7) == RB_DEST_DAC;
+    int      active[MST_NR_APUS], nact = 0;
+
+    for (int ch = 0; ch < MST_NR_APUS; ch++)
+        if (c->rt[ch].running)
+            active[nact++] = ch;
+
+    for (int i = 0; i < MST_BLOCK; i++) {
+        const float *prev = c->bus[c->bus_cur ^ 1];
+        float       *bus  = c->bus[c->bus_cur];
+        float        dl = 0.0f, dr = 0.0f;
+
+        memset(bus, 0, sizeof(c->bus[0]));
+        for (int k = 0; k < nact; k++) {
+            int   ch = active[k];
+            float s  = apu_sample(c, ch, prev);
+            if (s == 0.0f)
+                continue;
+            s *= apu_gain(c, ch);
+            /* Effect sends (measured): reg 2 bits 7-6 pick send bus 24h-27h,
+               bit 5 also feeds the next one (27h wraps to 24h). Mono, after
+               the amplitude, about unity at the driver's reg 8 low byte (00h,
+               ESS's "effect gain"; its scale is not measured yet). */
+            {
+                int e = (c->apu[ch][2] >> 6) & 3;
+                bus[BUS_FX_SEND + e] += s;
+                if (c->apu[ch][2] & 0x0020)
+                    bus[BUS_FX_SEND + ((e + 1) & 3)] += s;
+            }
+            if (c->apu[ch][2] & 0x0008) {
+                float g[4];
+                int   b = (c->apu[ch][2] & 7) << 2;
+                apu_pan_submix(c, ch, g);
+                for (int j = 0; j < 4; j++)
+                    bus[b + j] += s * g[j];
+            } else {
+                float pl, pr;
+                apu_pan_direct(c, ch, &pl, &pr);
+                dl += s * pl;
+                dr += s * pr;
+            }
+        }
+        out[i * 4 + 0] = ds_to_dac ? dl + bus[BUS_DAC_L] : 0.0f;
+        out[i * 4 + 1] = ds_to_dac ? dr + bus[BUS_DAC_R] : 0.0f;
+        out[i * 4 + 2] = bus[BUS_REAR_L];
+        out[i * 4 + 3] = bus[BUS_REAR_R];
+        c->bus_cur ^= 1;
+    }
+    c->sample_count += MST_BLOCK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Indexed data registers                                              */
+/* ------------------------------------------------------------------ */
+
+static uint16_t
+idr_read(mst_chip_t *c, int idx)
+{
+    idx &= NR_IDRS - 1;
+    if (idx == IDR_APU_DATA) {
+        int p = c->idr[IDR_CRAM_PTR];
+        return c->apu[(p >> 4) & 0x3f][p & 0xf];
+    }
+    return c->idr[idx];
+}
+
+static void
+idr_write(mst_chip_t *c, int idx, uint16_t val)
+{
+    idx &= NR_IDRS - 1;
+    if (idx == IDR_APU_DATA) {
+        int p = c->idr[IDR_CRAM_PTR];
+        apu_write(c, (p >> 4) & 0x3f, p & 0xf, val);
+        return;
+    }
+    c->idr[idx] = val;
+    if (idx == IDR_TIMER || idx == IDR_BOB_EN || idx == IDR_BOB_START)
+        update_bob(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* ASSP memory ports                                                   */
+/* ------------------------------------------------------------------ */
+
+static uint16_t *
+assp_word(mst_chip_t *c)
+{
+    int      space = (c->assp_index >> 16) & 3;
+    uint16_t a     = c->assp_index & 0xffff;
+
+    return (space == ASSP_SPACE_PROG) ? &c->assp_prog[a] : &c->assp_data[a];
+}
+
+static void
+assp_advance(mst_chip_t *c)
+{
+    c->assp_index = (c->assp_index & 0x30000) | ((c->assp_index + 1) & 0xffff);
+}
+
+/* ------------------------------------------------------------------ */
+/* Resets                                                              */
+/* ------------------------------------------------------------------ */
+
+static void
+reset_ds(mst_chip_t *c)
+{
+    apu_stop_all(c);
+    memset(c->apu, 0, sizeof(c->apu));
+    c->wp_irq = 0;
+}
+
+static void
+reset_chip(mst_chip_t *c)
+{
+    reset_ds(c);
+    memset(c->io, 0, sizeof(c->io));
+    memset(c->idr, 0, sizeof(c->idr));
+    c->idr_index     = 0;
+    c->wc_index      = 0;
+    c->wc_control    = 0;
+    c->host_irq_stat = 0;
+    c->sample_count  = 0;
+    c->ac97_data     = 0;
+    c->gpio_data = c->gpio_mask = c->gpio_dir = 0;
+    c->assp_index    = 0;
+    c->assp_host_irq = 0;
+    update_bob(c);
+    update_irq(c);
+}
+
+void
+mst_reset(mst_chip_t *c)
+{
+    reset_chip(c);
+    memset(c->wc, 0, sizeof(c->wc));
+    c->host_irq_ctrl = 0;
+    update_irq(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* I/O BAR                                                             */
+/* ------------------------------------------------------------------ */
+
+static uint16_t
+io_read16(mst_chip_t *c, uint32_t a)
+{
+    switch (a) {
+        case IO_IDR_DATA:
+            return idr_read(c, c->idr_index);
+        case IO_IDR_INDEX:
+            return c->idr_index;
+        case IO_WP_IRQ:
+            return c->wp_irq;
+        case IO_SAMPLE_COUNT:
+            return c->sample_count;
+        case IO_WC_INDEX:
+            return c->wc_index;
+        case IO_WC_DATA:
+            return c->wc[c->wc_index & (WC_REGS - 1)];
+        case IO_WC_CONTROL:
+            return c->wc_control;
+        case IO_HOST_IRQ_CTRL:
+            return c->host_irq_ctrl;
+        case IO_HOST_IRQ_STAT:
+            return c->host_irq_stat | (c->io[IO_HOST_IRQ_STAT + 1] << 8);
+        case IO_AC97_CMD:
+            return 0x0000; /* never busy */
+        case IO_ASSP_HOST_IRQ:
+            return c->assp_host_irq | (c->io[IO_ASSP_HOST_IRQ + 1] << 8);
+        case IO_AC97_DATA:
+            return c->ac97_data;
+        case IO_GPIO_DATA:
+            /* bit 15 docking status (0: not docked); bits 14-12 read 1 on
+               a real MX400 (77F4h after the Linux driver set it up) */
+            return 0x7000 | (c->gpio_data & 0x0fff);
+        case IO_GPIO_MASK:
+            return c->gpio_mask;
+        case IO_GPIO_DIR:
+            return c->gpio_dir;
+        case IO_ASSP_INDEX:
+            return c->assp_index & 0xffff;
+        case IO_ASSP_MEMSEL:
+            return (c->assp_index >> 16) & 3;
+        default:
+            return c->io[a] | (c->io[a + 1] << 8);
+    }
+}
+
+static uint8_t
+io_read8(mst_chip_t *c, uint32_t a)
+{
+    switch (a) {
+        case IO_HOST_IRQ_STAT:
+            return c->host_irq_stat;
+        case IO_AC97_CMD:
+            return 0x00; /* never busy */
+        case IO_ASSP_HOST_IRQ:
+            return c->assp_host_irq;
+        case IO_HOST_IRQ_STAT + 1: /* 0x1b: hardware volume control */
+        default:
+            break;
+    }
+    uint16_t w = io_read16(c, a & ~1u);
+    return (a & 1) ? (w >> 8) : (w & 0xff);
+}
+
+static void
+io_write16(mst_chip_t *c, uint32_t a, uint16_t v)
+{
+    switch (a) {
+        case IO_IDR_DATA:
+            idr_write(c, c->idr_index, v);
+            return;
+        case IO_IDR_INDEX:
+            c->idr_index = v;
+            return;
+        case IO_WP_IRQ:
+            c->wp_irq &= ~v; /* write 1 to clear */
+            return;
+        case IO_SAMPLE_COUNT:
+            return;
+        case IO_WC_INDEX:
+            c->wc_index = v & 0x1ff;
+            return;
+        case IO_WC_DATA:
+            c->wc[c->wc_index & (WC_REGS - 1)] = v;
+            for (int i = 0; i < MST_NR_APUS; i++)
+                c->rt[i].line_valid = 0;
+            return;
+        case IO_WC_CONTROL:
+            c->wc_control = v;
+            return;
+        case IO_HOST_IRQ_CTRL:
+            if ((v & HIRQ_RESET_MAESTRO) && !(c->host_irq_ctrl & HIRQ_RESET_MAESTRO))
+                reset_chip(c);
+            else if ((v & HIRQ_RESET_DS) && !(c->host_irq_ctrl & HIRQ_RESET_DS))
+                reset_ds(c);
+            c->host_irq_ctrl = v;
+            update_irq(c);
+            return;
+        case IO_AC97_DATA:
+            c->ac97_data = v;
+            return;
+        case IO_GPIO_DATA:
+            c->gpio_data = (c->gpio_data & c->gpio_mask) | (v & ~c->gpio_mask);
+            return;
+        case IO_GPIO_MASK:
+            c->gpio_mask = v;
+            return;
+        case IO_GPIO_DIR:
+            c->gpio_dir = v;
+            return;
+        case IO_ASSP_INDEX:
+            c->assp_index = (c->assp_index & 0x30000) | v;
+            return;
+        case IO_ASSP_MEMSEL:
+            c->assp_index = (c->assp_index & 0xffff) | ((uint32_t) (v & 3) << 16);
+            return;
+        default:
+            c->io[a]     = v & 0xff;
+            c->io[a + 1] = v >> 8;
+            return;
+    }
+}
+
+static void
+io_write8(mst_chip_t *c, uint32_t a, uint8_t v)
+{
+    switch (a) {
+        case IO_HOST_IRQ_STAT:
+            c->host_irq_stat &= ~v; /* write 1 to clear */
+            update_irq(c);
+            return;
+        case IO_AC97_CMD: {
+            int codec = ((c->io[IO_SDO_DEST] & 3) == 1) ? 1 : 0;
+            if (v & 0x80)
+                c->ac97_data = c->host.codec_read ? c->host.codec_read(c->host.priv, codec, v & 0x7e) : 0xffff;
+            else if (c->host.codec_write)
+                c->host.codec_write(c->host.priv, codec, v & 0x7e, c->ac97_data);
+            return;
+        }
+        case IO_ASSP_HOST_IRQ:
+            c->assp_host_irq &= ~v;
+            if (!c->assp_host_irq)
+                mst_ext_irq(c, HSTAT_ASSP, 0);
+            return;
+        case IO_ASSP_HOSTW_DA:
+            /* would interrupt the ASSP; nothing runs there yet */
+            c->io[a] = v;
+            return;
+        default:
+            break;
+    }
+    /* registers whose byte halves are independent */
+    if (a >= 0x1b && a <= 0x1f) {
+        c->io[a] = v;
+        return;
+    }
+    if (a >= 0x90 || a == IO_ASSP_HOSTW_IX || (a >= IO_RB_DEST && a < IO_RB_DEST + 0x0c)) {
+        c->io[a] = v;
+        return;
+    }
+    uint16_t w = io_read16(c, a & ~1u);
+    if (a & 1)
+        w = (w & 0x00ff) | (v << 8);
+    else
+        w = (w & 0xff00) | v;
+    io_write16(c, a & ~1u, w);
+}
+
+void
+mst_set_dsp_ack(mst_chip_t *c, int on)
+{
+    c->dsp_ack = on;
+}
+
+uint32_t
+mst_io_read(mst_chip_t *c, uint32_t addr, int len)
+{
+    addr &= MST_IO_SIZE - 1;
+
+    if (addr == IO_ASSP_DATA) {
+        uint32_t v = *assp_word(c);
+        /* The DSP itself is not emulated. With dsp_ack on, the words that
+           ESMGR reads back from the running kernel as "done" flags (data
+           1039h/103Bh/103Dh, 1 on a real MX400 every time) read as 1 while
+           the DSP is out of reset (control B bit 0). */
+        if (c->dsp_ack && ((c->assp_index >> 16) & 3) == ASSP_SPACE_DATA && (c->io[IO_ASSP_CTRL_B] & 1)) {
+            uint16_t a = c->assp_index & 0xffff;
+            if (a == 0x1039 || a == 0x103b || a == 0x103d)
+                v = 1;
+        }
+        assp_advance(c);
+        return v;
+    }
+    if (addr == IO_ASSP_INDEX && len == 4)
+        return c->assp_index;
+    switch (len) {
+        case 1:
+            return io_read8(c, addr);
+        case 2:
+            if (addr & 1)
+                return io_read8(c, addr) | (io_read8(c, addr + 1) << 8);
+            return io_read16(c, addr);
+        default:
+            return mst_io_read(c, addr, 2) | (mst_io_read(c, (addr + 2) & 0xff, 2) << 16);
+    }
+}
+
+void
+mst_io_write(mst_chip_t *c, uint32_t addr, uint32_t val, int len)
+{
+    addr &= MST_IO_SIZE - 1;
+
+    if (addr == IO_ASSP_DATA) {
+        *assp_word(c) = val & 0xffff;
+        assp_advance(c);
+        return;
+    }
+    if (addr == IO_ASSP_INDEX && len == 4) {
+        c->assp_index = val & 0x3ffff;
+        return;
+    }
+    switch (len) {
+        case 1:
+            io_write8(c, addr, val);
+            return;
+        case 2:
+            if (addr & 1) {
+                io_write8(c, addr, val & 0xff);
+                io_write8(c, addr + 1, val >> 8);
+            } else if (addr == IO_HOST_IRQ_STAT) {
+                io_write8(c, addr, val & 0xff);
+                io_write8(c, addr + 1, val >> 8);
+            } else
+                io_write16(c, addr, val);
+            return;
+        default:
+            mst_io_write(c, addr, val & 0xffff, 2);
+            mst_io_write(c, (addr + 2) & 0xff, val >> 16, 2);
+            return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+mst_chip_t *
+mst_create(const mst_host_t *host)
+{
+    mst_chip_t *c = calloc(1, sizeof(mst_chip_t));
+
+    c->host = *host;
+    mst_reset(c);
+    return c;
+}
+
+void
+mst_destroy(mst_chip_t *c)
+{
+    free(c);
+}
+
+int
+mst_debug_active_apus(const mst_chip_t *c)
+{
+    int n = 0;
+
+    for (int i = 0; i < MST_NR_APUS; i++)
+        n += !!c->rt[i].running;
+    return n;
+}
+
+uint16_t
+mst_debug_apu_reg(const mst_chip_t *c, int apu, int reg)
+{
+    return c->apu[apu & 0x3f][reg & 0xf];
+}
+
+uint16_t
+mst_debug_assp_word(const mst_chip_t *c, int space, uint32_t addr)
+{
+    return (space == ASSP_SPACE_PROG) ? c->assp_prog[addr & 0xffff] : c->assp_data[addr & 0xffff];
+}

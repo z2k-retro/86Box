@@ -50,6 +50,8 @@ add_library(snd OBJECT
     snd_csm.c
     snd_cmi8x38.c
     snd_solo1.c
+    snd_maestro.c
+    snd_maestro_core.c
     snd_covox.c
     snd_cs423x.c
     snd_imfc.cpp
