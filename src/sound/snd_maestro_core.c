@@ -210,14 +210,16 @@ update_irq(mst_chip_t *c)
 }
 
 /* IDR 6: bits 9-5 prescaler, bits 4-0 divider; rate = 49.152 MHz >>
-   (prescaler + 9) / (divider + 1). Runs while IDR 0x11 and 0x17 bit 0 are
-   both set (Linux es1968 bob_start/bob_stop; ESS PTPLAY.C). */
+   (prescaler + 9) / (divider + 1). Runs while IDR 0x17 bit 0 is set. Linux
+   es1968 also sets IDR 0x11 bit 0, but the MX400's Windows 9x driver never
+   writes IDR 0x11 (it writes only IDR 6 = 80F7h and IDR 0x17 = 1) and the
+   real card still interrupts at 31.2 Hz, so IDR 0x11 is not required. */
 static void
 update_bob(mst_chip_t *c)
 {
     double period = 0.0;
 
-    if ((c->idr[IDR_BOB_EN] & 1) && (c->idr[IDR_BOB_START] & 1)) {
+    if (c->idr[IDR_BOB_START] & 1) {
         int    prescale = (c->idr[IDR_TIMER] >> 5) & 0x1f;
         int    divide   = c->idr[IDR_TIMER] & 0x1f;
         double rate     = (49152000.0 / (double) (1u << (prescale + 9))) / (double) (divide + 1);
@@ -236,9 +238,12 @@ update_bob(mst_chip_t *c)
 void
 mst_timer_expired(mst_chip_t *c)
 {
+    /* The status bit is set whether or not the interrupt is enabled; the
+       enable in 0x18 only gates the line. The MX400 driver's handler reads
+       0x1A (04h), clears the enable, and acknowledges by writing 1 to port
+       4, never to 0x1A, so the status bit follows port 4 bit 0. */
     c->wp_irq |= 1;
-    if (c->host_irq_ctrl & HSTAT_DS) /* DSIE */
-        c->host_irq_stat |= HSTAT_DS;
+    c->host_irq_stat |= HSTAT_DS;
     update_irq(c);
 }
 
@@ -735,6 +740,10 @@ io_write16(mst_chip_t *c, uint32_t a, uint16_t v)
             return;
         case IO_WP_IRQ:
             c->wp_irq &= ~v; /* write 1 to clear */
+            if (!(c->wp_irq & 1)) {
+                c->host_irq_stat &= ~HSTAT_DS;
+                update_irq(c);
+            }
             return;
         case IO_SAMPLE_COUNT:
             return;
@@ -788,6 +797,8 @@ io_write8(mst_chip_t *c, uint32_t a, uint8_t v)
     switch (a) {
         case IO_HOST_IRQ_STAT:
             c->host_irq_stat &= ~v; /* write 1 to clear */
+            if (v & HSTAT_DS)
+                c->wp_irq &= ~1;
             update_irq(c);
             return;
         case IO_AC97_CMD: {
