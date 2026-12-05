@@ -24,8 +24,8 @@
  *
  *          Calibrated against a real MX400: amplitude steps of 1/16 octave,
  *          square-root pan law, linear interpolation (also what the Windows
- *          DirectSound path uses). Still assumed: 0xd0 with the 6 dB bit
- *          set is unity (ESS's test program and Linux use that setting).
+ *          DirectSound path uses). Amplitude FFh is unity, inferred from
+ *          the delay-line measurement (see apu_gain).
  *
  * Authors: Z2k Retro and contributors.
  *
@@ -129,8 +129,9 @@
    (flat 50 Hz-20 kHz) and 6 samples late, whatever its buffer registers say
    (loop length, reg 8 low byte and reg 1 changed nothing). The driver runs
    its copies at F0h, i.e. about unity. One frame of the latency comes from
-   the bus double buffer. */
-#define BUS_READ_GAIN   0.2371f
+   the bus double buffer. With FFh as unity amplitude (see apu_gain), the
+   bus read itself is -0.85 dB. */
+#define BUS_READ_GAIN   0.907f
 #define BUS_READ_DELAY  5
 
 typedef struct apu_rt_t {
@@ -379,16 +380,21 @@ fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
 }
 
 /* Gain from the channel's "amplitude now" (register 9 bits 15-8) and the
-   6 dB bit (register 2 bit 4). 0xd0 with 6 dB is taken as unity: ESS's
-   PTPLAY.C and Linux use exactly that for both a centred mono channel and
-   a hard-panned stereo pair. Measured on a real MX400 (Dec 2026, Windows
+   6 dB bit (register 2 bit 4). Measured on a real MX400 (Dec 2026, Windows
    driver stepping DirectSound volume): each step is 1/16 of an octave
-   (0.376 dB). DD/D1/C1/AB/8E gave 0/-4.5/-10.5/-18.6/-27.4 dB. */
+   (0.376 dB). DD/D1/C1/AB/8E gave 0/-4.5/-10.5/-18.6/-27.4 dB.
+   Absolute level: FFh without the 6 dB bit is taken as unity. A delay APU
+   at D0h with the 6 dB bit re-plays its source bus 12.5 dB down; with FFh
+   as unity the amplitude accounts for 11.6 dB of that, so bus reads are
+   close to unity, and the driver's F0h + 6 dB graph copies come out at
+   +0.4 dB, i.e. the unity copies it intends. (An earlier build took D0h +
+   6 dB as unity, after ESS's test program, which put the driver's F0h +
+   6 dB DirectSound streams 12 dB too hot and distorted everything.) */
 static float
 apu_gain(const mst_chip_t *c, int ch)
 {
     int   amp = c->apu[ch][9] >> 8;
-    float g   = 0.5f * exp2f((float) (amp - 0xd0) / 16.0f);
+    float g   = exp2f((float) (amp - 0xff) / 16.0f);
 
     if (c->apu[ch][2] & 0x0010)
         g *= 2.0f;
