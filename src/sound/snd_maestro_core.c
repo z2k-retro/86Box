@@ -899,13 +899,20 @@ mst_io_write(mst_chip_t *c, uint32_t addr, uint32_t val, int len)
             if (addr & 1) {
                 io_write8(c, addr, val & 0xff);
                 io_write8(c, addr + 1, val >> 8);
-            } else if (addr == IO_HOST_IRQ_STAT) {
+            } else if (addr == IO_HOST_IRQ_STAT || addr == IO_AC97_CMD) {
+                /* the MX400 9x driver issues AC'97 commands as 16-bit
+                   writes to 30h (e.g. 0018h = write register 18h) */
                 io_write8(c, addr, val & 0xff);
                 io_write8(c, addr + 1, val >> 8);
             } else
                 io_write16(c, addr, val);
             return;
         default:
+            if (addr == IO_AC97_CMD) { /* data (32h) before the command */
+                mst_io_write(c, IO_AC97_DATA, val >> 16, 2);
+                mst_io_write(c, IO_AC97_CMD, val & 0xffff, 2);
+                return;
+            }
             mst_io_write(c, addr, val & 0xffff, 2);
             mst_io_write(c, (addr + 2) & 0xff, val >> 16, 2);
             return;
