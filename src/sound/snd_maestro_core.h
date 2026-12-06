@@ -63,6 +63,14 @@ extern void     mst_io_write(mst_chip_t *c, uint32_t addr, uint32_t val, int len
 #define MST_DSP_EMULATED 2
 extern void mst_set_dsp_mode(mst_chip_t *c, int mode);
 
+/* Legacy FM port write (port & 3: 0 index, 1 data, 2 index bank 2, 3 data).
+   Latched for the DSP (I/O 0000h/0001h) and raised as DSP interrupt 1. */
+extern void mst_fm_write(mst_chip_t *c, int port, uint8_t val);
+/* on: the host synthesizes legacy FM, so the DSP's own FM output (DSP-fed
+   channels while a DOS FM kernel is loaded) is muted */
+extern void mst_set_fm_stub(mst_chip_t *c, int on);
+extern int  mst_dos_fm_loaded(const mst_chip_t *c);
+
 /* Called when the timer armed through host->timer_arm runs out. */
 extern void mst_timer_expired(mst_chip_t *c);
 

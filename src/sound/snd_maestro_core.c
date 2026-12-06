@@ -179,6 +179,14 @@ struct mst_chip_t {
     uint16_t fm_line[3][16];  /* DSP-fed channel pairs 56/57, 58/59, 60/61: line being played */
     int      fm_pos[3];
 
+    /* Legacy FM (388h-38Bh). The chip latches the register index and data
+       and raises DSP interrupt 1 ("ASSP FM", datasheet table 10); the DOS
+       FM kernels read them from DSP I/O 0000h (index, bit 8 = second bank)
+       and 0001h (data). */
+    uint16_t fm_index;
+    uint8_t  fm_data;
+    int      fm_stub;         /* host synthesizes FM: mute the DSP's FM output */
+
     double   bob_period_us;
 
     float    bus[2][NR_BUSES]; /* submix buses: [cur ^ 1] holds the last frame */
@@ -501,6 +509,14 @@ apu_next(const mst_chip_t *c, int ch, uint32_t a)
    never as DirectSound voices, so the channel number and mode decide. */
 static float fm_sample(mst_chip_t *c, int ch);
 
+/* A DOS FM kernel (MX400.COM's, or the one ESMGR loads for a DOS box) has a
+   jump in interrupt vector 1 (FM); the Windows kernel returns there. */
+static int
+dos_fm_loaded(const mst_chip_t *c)
+{
+    return c->dsp.prog[2] == 0x7980;
+}
+
 static int
 dsp_fed(const mst_chip_t *c, int ch, int mode)
 {
@@ -601,6 +617,8 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
     if (mode < APU_16BIT_LINEAR || mode > APU_8BIT_STEREO)
         return 0.0f;
     if (dsp_fed(c, ch, mode)) {
+        if (c->fm_stub && dos_fm_loaded(c))
+            return 0.0f;
         if (c->dsp_mode == MST_DSP_EMULATED)
             return fm_sample(c, ch);
         return c->src_out[ch & 1];
@@ -681,8 +699,9 @@ dsp_frame(mst_chip_t *c)
 static uint16_t
 dsp_io_in(void *priv, uint16_t port)
 {
-    (void) priv;
-    (void) port;
+    const mst_chip_t *c = priv;
+    if ((port & 0xf000) == 0x0000)      /* table 8: FM; 0000h index, 0001h data */
+        return (port & 1) ? c->fm_data : c->fm_index;
     return 0;     /* ring bus, ADC, I2S, S/PDIF inputs: nothing connected */
 }
 
@@ -1058,6 +1077,32 @@ io_write8(mst_chip_t *c, uint32_t a, uint8_t v)
     else
         w = (w & 0xff00) | v;
     io_write16(c, a & ~1u, w);
+}
+
+void
+mst_fm_write(mst_chip_t *c, int port, uint8_t val)
+{
+    switch (port & 3) {
+        case 0: c->fm_index = val; break;
+        case 2: c->fm_index = 0x100 | val; break;
+        default:
+            c->fm_data = val;
+            if (c->dsp_mode == MST_DSP_EMULATED && (c->io[IO_ASSP_CTRL_B] & 1))
+                mdsp_irq(&c->dsp, 1);
+            break;
+    }
+}
+
+void
+mst_set_fm_stub(mst_chip_t *c, int on)
+{
+    c->fm_stub = on;
+}
+
+int
+mst_dos_fm_loaded(const mst_chip_t *c)
+{
+    return dos_fm_loaded(c);
 }
 
 void

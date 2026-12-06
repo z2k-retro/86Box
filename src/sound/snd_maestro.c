@@ -47,6 +47,8 @@
 #include <86box/timer.h>
 #include <86box/sound.h>
 #include <86box/snd_ac97.h>
+#include <86box/snd_opl.h>
+#include <86box/snd_mpu401.h>
 #include <86box/plat_unused.h>
 #include <86box/plat.h>
 #include <86box/path.h>
@@ -82,6 +84,13 @@ typedef struct maestro_t {
 
     FILE *logf;
     FILE *tracef;
+
+    /* legacy DOS audio (config 40h/50h) */
+    int      dos_fm;   /* option: legacy FM through 86Box's OPL3 */
+    fm_drv_t opl;
+    int      fm_io;    /* 388h-38Bh claimed */
+    mpu_t   *mpu;
+    uint16_t mpu_io;   /* MPU-401 base in use, 0 = off */
 
     float   out[MST_BLOCK * 4];
     int16_t ring[MST_BLOCK * 8 * 2];
@@ -340,6 +349,95 @@ maestro_remap(maestro_t *dev)
 }
 
 /* ------------------------------------------------------------------ */
+/* Legacy DOS audio                                                    */
+/* ------------------------------------------------------------------ */
+
+/* FM, 388h-38Bh. On the real chip the FM registers are latched and handed
+   to the DSP as interrupt 1, and a DOS FM program (MX400.COM's, or the one
+   ESMGR loads for a DOS box) synthesizes them onto channels 56/57; the FM
+   status/timers answer in hardware (measured: AdLib detection passes with
+   no DSP program loaded). That DSP program is not decoded yet, so 86Box's
+   OPL3 stands in for the synthesis; the writes still reach the DSP. */
+static uint8_t
+maestro_fm_read(uint16_t port, void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    return dev->opl.read(port, dev->opl.priv);
+}
+
+static void
+maestro_fm_write(uint16_t port, uint8_t val, void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+
+    if (dev->tracef)
+        fprintf(dev->tracef, "%11.6f  FM %03x %02x\n", trace_time(dev), port, val);
+    mst_fm_write(dev->chip, port & 3, val);
+    if (dev->dos_fm)
+        dev->opl.write(port, val, dev->opl.priv);
+}
+
+static void
+maestro_get_music(int32_t *buffer, uint16_t len, void *priv)
+{
+    maestro_t     *dev = (maestro_t *) priv;
+    const int32_t *opl_buf;
+    int            pl = 32768, pr = 32768, ml = 32768, mr = 32768;
+    double         gl, gr;
+
+    if (!dev->dos_fm)
+        return;
+    opl_buf = dev->opl.update(dev->opl.priv);
+    if (dev->fm_io) {
+        /* through the chip's mixer: the codec's PCM and master volumes */
+        if (dev->codec) {
+            ac97_codec_getattn(dev->codec, 0x18, &pl, &pr);
+            ac97_codec_getattn(dev->codec, 0x02, &ml, &mr);
+        }
+        gl = (double) pl * ml / (32768.0 * 32768.0);
+        gr = (double) pr * mr / (32768.0 * 32768.0);
+        for (int c = 0; c < (int) len * 2; c += 2) {
+            buffer[c] += (int32_t) (opl_buf[c] * gl);
+            buffer[c + 1] += (int32_t) (opl_buf[c + 1] * gr);
+        }
+    }
+    dev->opl.reset_buffer(dev->opl.priv);
+}
+
+/* Config 40h (legacy audio control): bit 15 legacy audio disable, bit 3
+   MPU-401 I/O, bit 1 FM, bit 0 Sound Blaster. Config 50h bits 4:3 pick the
+   MPU-401 base (00 330h, 01 300h, 10 320h, 11 340h; measured: MX400.COM's
+   9A84015Ch answers at 340h, 9A840144h at 330h). The Sound Blaster block
+   did not answer on the real card in any setting tried, so it is left out. */
+static void
+maestro_legacy_update(maestro_t *dev)
+{
+    static const uint16_t mpu_base[4] = { 0x330, 0x300, 0x320, 0x340 };
+    uint16_t lac = dev->pci_regs[0x40] | (dev->pci_regs[0x41] << 8);
+    int      on  = !(lac & 0x8000);
+    int      fm  = on && (lac & 0x0002);
+    uint16_t mpu = (on && (lac & 0x0008)) ? mpu_base[(dev->pci_regs[0x50] >> 3) & 3] : 0;
+
+    if (fm != dev->fm_io) {
+        if (fm)
+            io_sethandler(0x0388, 4, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+        else
+            io_removehandler(0x0388, 4, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+        dev->fm_io = fm;
+    }
+    if (dev->mpu && mpu != dev->mpu_io) {
+        mpu401_change_addr(dev->mpu, mpu);
+        dev->mpu_io = mpu;
+    }
+    if (dev->logf) {
+        fprintf(dev->logf, "Maestro: legacy 40h=%04X 50h=%02X: FM %s, MPU-401 %03X\n",
+                lac, dev->pci_regs[0x50], fm ? "on" : "off", mpu);
+        fflush(dev->logf);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* PCI configuration                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -396,6 +494,9 @@ maestro_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
             break;
         case 0x40 ... 0x41: /* legacy audio control */
         case 0x50 ... 0x53: /* configuration A, B */
+            dev->pci_regs[addr] = val;
+            maestro_legacy_update(dev);
+            break;
         case 0x54 ... 0x57: /* ACPI control A, B */
         case 0x58 ... 0x59: /* user configuration A */
         case 0x60 ... 0x61: /* distributed DMA */
@@ -467,6 +568,10 @@ maestro_reset(void *priv)
     mst_reset(dev->chip);
     if (dev->codec)
         ac97_codec_reset(dev->codec);
+    dev->pci_regs[0x40] = 0x7f;
+    dev->pci_regs[0x41] = 0x90;
+    memset(&dev->pci_regs[0x50], 0, 4);
+    maestro_legacy_update(dev);
 }
 
 static void *
@@ -524,6 +629,18 @@ maestro_init(const device_t *info)
     sound_add_handler(maestro_get_buffer, dev);
     sound_set_cd_audio_filter(maestro_filter_cd_audio, dev);
 
+    /* legacy DOS audio: off until config 40h enables it (as MX400.COM and
+       ESMGR do) */
+    dev->dos_fm = device_get_config_int("dos_fm");
+    mst_set_fm_stub(dev->chip, dev->dos_fm);
+    if (dev->dos_fm) {
+        fm_driver_get(FM_YMF262, &dev->opl);
+        music_add_handler(maestro_get_music, dev);
+    }
+    dev->mpu = calloc(1, sizeof(mpu_t));
+    mpu401_init(dev->mpu, 0, 0, M_UART, device_get_config_int("receive_input"));
+    maestro_legacy_update(dev);
+
     maestro_speed_changed(dev);
     timer_add(&dev->block_timer, maestro_block, dev, 1);
     timer_set_delay_u64(&dev->block_timer, dev->block_latch);
@@ -537,6 +654,8 @@ maestro_close(void *priv)
     maestro_t *dev = (maestro_t *) priv;
 
     mst_destroy(dev->chip);
+    if (dev->mpu)
+        free(dev->mpu);
     if (dev->logf)
         fclose(dev->logf);
     if (dev->tracef)
@@ -560,6 +679,28 @@ static const device_config_t maestro_config[] = {
             { .description = "Emulated DSP (experimental)",    .value = 2 },
             { .description = ""                                           }
         },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "dos_fm",
+        .description    = "DOS FM synthesis (OPL3 stand-in for the DSP's FM program)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "receive_input",
+        .description    = "Receive MIDI input (MPU-401)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     {
