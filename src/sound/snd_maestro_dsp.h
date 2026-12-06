@@ -31,7 +31,18 @@ typedef struct mdsp_host_t {
     uint16_t (*io_in)(void *priv, uint16_t port);              /* AF rr pppp */
     void (*io_out)(void *priv, uint16_t port, uint16_t value);   /* 0C rr pppp */
     void (*log)(void *priv, const char *msg);
+    /* DSP DMA (OUT 4000h/4001h/4002h): 32 bytes at a host byte address */
+    void (*dma_read)(void *priv, uint32_t addr, uint8_t *buf, int n);
+    void (*dma_write)(void *priv, uint32_t addr, const uint8_t *buf, int n);
 } mdsp_host_t;
+
+/* Timing measured on the MX400 (probe round 8): about 19 million
+   instructions per second; transferred data is visible about 25
+   instructions after the 4002h write; the end-of-DMA interrupt comes much
+   later (not within ~500 instructions, but within ~2500). */
+#define MDSP_DMA_DATA_DELAY 24
+#define MDSP_DMA_IRQ_DELAY  1000
+#define MDSP_IRQ_DMA        7
 
 struct mdsp_t {
     mdsp_host_t host;
@@ -62,7 +73,23 @@ struct mdsp_t {
     uint16_t blk_start, blk_end;
 
     int      running;
-    int      waiting;    /* stalled in 0D/0E/BE2x-style wait until an interrupt */
+    int      waiting;    /* stalled in BE30-style wait until an interrupt is taken */
+
+    /* interrupts (probe rounds 7-8) */
+    int      ie_delay;   /* instructions before a new BE40 lets interrupts in */
+    int      ie;         /* BE40 on, BE41 off; off after a start and while a handler runs */
+    uint32_t pending;    /* bit n: interrupt n waiting (kept while interrupts are off) */
+    int      depth;      /* handlers entered and not yet returned from */
+    int32_t  sv_acc[16]; /* acc and page come back after a handler (round 7 ctx) */
+    uint8_t  sv_dp[16];
+    uint16_t sv_sp[16];  /* call depth at entry, to tell an interrupt frame on EF */
+
+    /* DMA unit */
+    uint16_t dma_lo, dma_hi, dma_ctl;
+    uint32_t dma_addr;   /* latched at the 4002h write, +32 after each transfer */
+    int      dma_data_t; /* instructions until the data lands (0 = idle) */
+    int      dma_irq_t;  /* instructions until interrupt 7 */
+    uint8_t  dma_buf[32];
     uint32_t unknown_seen[256 / 32];   /* opcode high bytes executed but not modelled */
     uint64_t steps;
 };
@@ -73,5 +100,6 @@ uint16_t mdsp_host_read(mdsp_t *d, int space, uint16_t addr);
 void     mdsp_host_write(mdsp_t *d, int space, uint16_t addr, uint16_t val);
 int      mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len); /* returns words used */
 int      mdsp_ins_len(uint16_t w);
+void     mdsp_irq(mdsp_t *d, int n);  /* raise DSP interrupt n (0-23) */
 
 #endif

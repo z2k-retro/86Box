@@ -223,6 +223,111 @@ mdsp_reset(mdsp_t *d)
     d->blk     = 0;
     d->running = 1;
     d->waiting = 0;
+    d->ie      = 0;     /* round 7: interrupts are off after a start until BE40 */
+    d->ie_delay = 0;
+    d->pending = 0;
+    d->depth   = 0;
+    d->dma_data_t = d->dma_irq_t = 0;
+}
+
+void
+mdsp_irq(mdsp_t *d, int n)
+{
+    d->pending |= 1u << (n & 31);
+}
+
+/* ------------------------------------------------------------------ DMA unit
+   Round 7: 4000h/4001h hold a host byte address (bits 1:0 ignored); the
+   4002h write latches it and starts a 32-byte transfer. Bit 14 = DSP to host.
+   The DSP side is 1000h + ((offset XOR 30h) & 3Fh) * 10h (offset 0 = 1300h,
+   the datasheet's default base). The address steps by 32 after a transfer. A
+   4002h write while one is in flight only changes where it lands. */
+static uint16_t
+dma_dsp_addr(const mdsp_t *d)
+{
+    return 0x1000 + (((d->dma_ctl ^ 0x30) & 0x3f) << 4);
+}
+
+static void wr(mdsp_t *d, uint16_t a, uint16_t v);
+static uint16_t rd(mdsp_t *d, uint16_t a);
+
+static void
+dma_out(mdsp_t *d, uint16_t port, uint16_t v)
+{
+    if (port == 0x4000)
+        d->dma_lo = v;
+    else if (port == 0x4001)
+        d->dma_hi = v;
+    else if (port == 0x4002) {
+        d->dma_ctl = v;
+        if (!d->dma_data_t) {           /* round 8: back-to-back transfers each landed */
+            d->dma_addr   = ((uint32_t) (d->dma_hi & 0x0fff) << 16) | (d->dma_lo & 0xfffc);
+            d->dma_data_t = MDSP_DMA_DATA_DELAY;
+            d->dma_irq_t  = MDSP_DMA_IRQ_DELAY;
+        }
+    }
+}
+
+static void
+dma_land(mdsp_t *d)
+{
+    uint16_t base = dma_dsp_addr(d);
+    int      i;
+    if (d->dma_ctl & 0x4000) {
+        for (i = 0; i < 16; i++) {
+            uint16_t v = rd(d, base + i);
+            d->dma_buf[i * 2] = v & 0xff;
+            d->dma_buf[i * 2 + 1] = v >> 8;
+        }
+        if (d->host.dma_write)
+            d->host.dma_write(d->host.priv, d->dma_addr, d->dma_buf, 32);
+    } else {
+        memset(d->dma_buf, 0, sizeof d->dma_buf);
+        if (d->host.dma_read)
+            d->host.dma_read(d->host.priv, d->dma_addr, d->dma_buf, 32);
+        for (i = 0; i < 16; i++)
+            wr(d, base + i, d->dma_buf[i * 2] | (d->dma_buf[i * 2 + 1] << 8));
+    }
+    d->dma_addr += 32;
+    d->dma_lo = d->dma_addr & 0xffff;   /* round 8: 4002h alone continues with the next 32 bytes */
+    d->dma_hi = d->dma_addr >> 16;
+}
+
+static void
+take_irq(mdsp_t *d)
+{
+    int n;
+    for (n = 1; n < 24; n++)            /* GUESS: lowest number first */
+        if (d->pending & (1u << n))
+            break;
+    if (n >= 24)
+        return;
+    d->pending &= ~(1u << n);
+    if (d->depth < 16) {
+        d->sv_acc[d->depth] = d->acc;
+        d->sv_dp[d->depth]  = d->dp;
+        d->sv_sp[d->depth]  = (uint16_t) d->sp;
+    }
+    d->depth++;
+    d->stack[d->sp & 15] = d->pc;
+    d->sp++;
+    d->ie      = 0;                     /* round 8: a handler runs with interrupts off */
+    d->waiting = 0;
+    d->pc      = (uint16_t) (n * 2);
+}
+
+/* return from a handler: restore what the hardware keeps (round 7: acc and
+   page come back, pointer 0 does not) */
+static void
+irq_return(mdsp_t *d)
+{
+    d->depth--;
+    if (d->depth >= 0 && d->depth < 16) {
+        d->acc = d->sv_acc[d->depth];
+        d->dp  = d->sv_dp[d->depth];
+    }
+    if (d->depth < 0)
+        d->depth = 0;
 }
 
 /* ------------------------------------------------------------------ execute */
@@ -294,7 +399,9 @@ step(mdsp_t *d)
             break;
         case 0x0c:                              /* OUT port <- [rr] */
             a = rd(d, ea(d, l));
-            if (d->host.io_out)
+            if ((w2 & 0xf000) == 0x4000)
+                dma_out(d, w2, a);
+            else if (d->host.io_out)
                 d->host.io_out(d->host.priv, w2, a);
             break;
         case 0x50: case 0x51: case 0x52: case 0x53: {
@@ -334,16 +441,15 @@ step(mdsp_t *d)
         case 0x77: case 0xab: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
         case 0x74: (void) ea(d, l); d->acc -= d->p; break;
         case 0x79: npc = w2; break;             /* JMP */
-        case 0x7b:                              /* round 6: branch if the current pointer was non-zero, then step it */
+        case 0x7b:
+            /* Rounds 6-7: 7B mm aaaa is a counted loop. Like any mode byte it
+               steps the current pointer, then selects pointer (mm & 7) if bit 3
+               is set; it branches if the (new) current pointer is non-zero.
+               Round 7: entering a 7B9F loop with pointer 0 current left
+               pointer 0 one lower, so the step comes before the select. */
             if (l & 0x80) {
-                uint16_t old = d->ptr[d->cur];
-                if (l & 8) {
-                    mode_step(d, (uint8_t) (l & 0x8f));      /* select first */
-                    old = d->ptr[d->cur];
-                    mode_step(d, (uint8_t) (l & 0xf0));
-                } else
-                    mode_step(d, l);
-                if (old != 0)
+                mode_step(d, l);
+                if (d->ptr[d->cur] != 0 || (l & 0x70) == 0)
                     npc = w2;
             } else
                 unknown(d, w);
@@ -388,12 +494,15 @@ step(mdsp_t *d)
         case 0xa6: case 0xac:                   /* round 6: store an internal register (FFFFh in tests) */
             wr(d, ea(d, l), 0xffff);
             break;
-        case 0x0d: case 0x0e:
-            /* Round 6: the test program stopped here (no state dump). The
-               kernel uses 0D3C/0D7E after storing a flag, so this is probably
-               "wait for an event". GUESS: stall until an interrupt. */
+        case 0x0d:
+            /* Round 9: 0D rr sets the data page from [rr]. The kernel stores a
+               descriptor page (40h = the converter block at 2000h) at 103Ch,
+               then 0D3C, then reads fields 05h/06h/11h/12h; BC20 goes back. */
+            d->dp = (uint8_t) rd(d, ea(d, l));
+            break;
+        case 0x0e:
+            /* Round 6: stopped test programs (no state dump). GUESS: a wait. */
             d->waiting = 1;
-            npc = pc + len;
             break;
         case 0xae: wr(d, ea(d, l), w2); break;
         case 0xaf:
@@ -440,8 +549,22 @@ step(mdsp_t *d)
                 d->acc >>= 1;
             } else if (l == 0x19) {
                 d->acc -= 1;
+            } else if (l == 0x3a && d->depth > 0) {
+                npc = pop(d);                   /* round 8: return from interrupt, interrupts on */
+                irq_return(d);
+                d->ie = 1;
+            } else if (l == 0x40) {
+                if (!d->ie)
+                    d->ie_delay = 2;            /* round 8: BE41 BE40 BE41 let nothing in */
+                d->ie = 1;                      /* round 7 */
+            } else if (l == 0x41) {
+                d->ie = 0;
             } else if (l == 0x20 || l == 0x21 || l == 0x30 || l == 0x38 || l == 0x3a || l == 0x3d || (l >= 0x60 && l < 0x80)) {
-                d->waiting = 1;                 /* round 6: stopped the program, like 0D/0E */
+                /* Rounds 6-8: wait until an interrupt is taken (never, with
+                   interrupts off). The kernel idles in BE30. BE38 never woke
+                   in round 7; the others woke but resumed oddly on the real
+                   chip (round 8), which the kernel avoids. */
+                d->waiting = 1;
             } else if (!(l & 0x80)) {
                 /* BE04/10/1E/40/41/43/47 etc.: no visible effect on acc */
             } else
@@ -457,8 +580,12 @@ step(mdsp_t *d)
                 d->reg[l & 0x7f] = w2;
             break;
         case 0xef:
-            if (cond(d, l))
+            if (cond(d, l)) {
                 npc = pop(d);
+                /* round 8: EF00 also leaves a handler, but interrupts stay off */
+                if (d->depth > 0 && d->depth <= 16 && d->sp == d->sv_sp[d->depth - 1])
+                    irq_return(d);
+            }
             break;
         default:
             unknown(d, w);
@@ -483,8 +610,22 @@ int
 mdsp_run(mdsp_t *d, int n)
 {
     int i;
-    for (i = 0; i < n && d->running && !d->waiting; i++)
+    for (i = 0; i < n && d->running; i++) {
+        if (d->dma_data_t && !--d->dma_data_t)
+            dma_land(d);
+        if (d->dma_irq_t && !--d->dma_irq_t)
+            d->pending |= 1u << MDSP_IRQ_DMA;
+        if (d->ie_delay)
+            d->ie_delay--;
+        else if (d->ie && d->pending && !d->rpt)
+            take_irq(d);
+        if (d->waiting) {
+            if (!d->dma_data_t && !d->dma_irq_t)
+                break;                  /* nothing can wake it inside this call */
+            continue;
+        }
         step(d);
+    }
     return i;
 }
 
