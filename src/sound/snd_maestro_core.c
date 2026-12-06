@@ -178,6 +178,13 @@ struct mst_chip_t {
     int      bus_cur;
 
     int      dsp_ack;    /* stand-in for the DSP kernel's "done" flags */
+
+    /* high-level stand-in for the DSP's rate-converter overlay (src_frame) */
+    int      src_on;
+    uint32_t assp_hle_pos; /* byte address of the next source frame */
+    uint32_t src_frac;   /* 16.16 position between src_s[0] and src_s[1] */
+    float    src_s[2][2];
+    float    src_out[2];
 };
 
 static void
@@ -473,6 +480,92 @@ apu_next(const mst_chip_t *c, int ch, uint32_t a)
 }
 
 /* One output sample of channel ch, before gain and routing; advances it. */
+/* Channels fed by the DSP. Under Windows ESMGR plays the output of the
+   DSP's rate converter on APUs 58/59 (16-bit mono, page 85h, i.e. address
+   bit 23 set, 48 kHz, pans 10h/00h); the DOS TSR does the same with its FM
+   program. Those addresses never refer to memory anyone has written: on
+   the real card the DSP supplies the samples through the WaveCache (its
+   kernel has interrupt vectors for channels 57/59/61). Since the DSP is
+   not emulated, such channels play the rate-converter stand-in below, or
+   silence, instead of stale memory (which came out as a drone). */
+static int
+dsp_fed(const mst_chip_t *c, int ch, int mode)
+{
+    return ch >= 56 && ch <= 61 && mode == APU_16BIT_LINEAR && (c->apu[ch][4] & 0x8000);
+}
+
+static float
+src_read(mst_chip_t *c, uint32_t addr)
+{
+    uint8_t b[2] = { 0, 0 };
+
+    if (c->host.mem_read)
+        c->host.mem_read(c->host.priv, addr, b, 2);
+    return (float) (int16_t) (b[0] | (b[1] << 8)) / 32768.0f;
+}
+
+/* High-level stand-in for ESMGR's rate-converter overlay (gawSRCCode0800),
+   run once per output frame. ESMGR uses it for every waveOut/MME sound
+   with one fixed set of parameters (identical in every real-card capture):
+   - data 2001h/2002h: host ring start (low/high word), 03BC0000h
+   - data 2003h/2004h: ring end, 03BC2C00h (11264 bytes = 2 x 64 ms)
+   - data 2005h/2006h: the DSP's read position, which ESMGR polls
+   - data 2000h = 1 while running; program 0800h loaded, data 1020h = 0800h
+   The ring holds 16-bit stereo at 22050 Hz: on the real card the read
+   position advances about 5630 bytes per 64 ms, in 32-byte DMA steps.
+   Output is 48 kHz, left on the even channel (58), right on the odd (59).
+   The real program filters with a 780-word polyphase table; this uses
+   linear interpolation for now. */
+#define SRC_STEP ((uint32_t) (22050.0 * 65536.0 / MST_RATE + 0.5))
+
+static void
+src_frame(mst_chip_t *c)
+{
+    const uint16_t *d   = c->assp_data;
+    int             run = (c->io[IO_ASSP_CTRL_B] & 1) && d[0x1020] == 0x0800 && d[0x2000] == 1;
+
+    if (!run) {
+        c->src_on     = 0;
+        c->src_out[0] = c->src_out[1] = 0.0f;
+        return;
+    }
+    uint32_t base = ((uint32_t) d[0x2002] << 16) | d[0x2001];
+    uint32_t end  = ((uint32_t) d[0x2004] << 16) | d[0x2003];
+    uint32_t cur  = ((uint32_t) d[0x2006] << 16) | d[0x2005];
+    if (end <= base || end - base > 0x100000)
+        return;
+    if (!c->src_on) {
+        c->src_on   = 1;
+        c->src_frac = 0;
+        memset(c->src_s, 0, sizeof(c->src_s));
+        c->assp_hle_pos = base;
+    }
+    if (cur < base || cur >= end) /* driver moved the ring: restart */
+        c->assp_hle_pos = base;
+
+    float f       = (float) c->src_frac / 65536.0f;
+    c->src_out[0] = c->src_s[0][0] + (c->src_s[1][0] - c->src_s[0][0]) * f;
+    c->src_out[1] = c->src_s[0][1] + (c->src_s[1][1] - c->src_s[0][1]) * f;
+
+    c->src_frac += SRC_STEP;
+    while (c->src_frac >= 0x10000) {
+        uint32_t p = c->assp_hle_pos;
+        c->src_frac -= 0x10000;
+        c->src_s[0][0] = c->src_s[1][0];
+        c->src_s[0][1] = c->src_s[1][1];
+        c->src_s[1][0] = src_read(c, p);
+        c->src_s[1][1] = src_read(c, p + 2);
+        p += 4;
+        if (p >= end)
+            p = base;
+        c->assp_hle_pos = p;
+        /* the position the driver polls moves in 32-byte DMA steps */
+        uint32_t rep = p & ~(uint32_t) 0x1f;
+        c->assp_data[0x2005] = rep & 0xffff;
+        c->assp_data[0x2006] = rep >> 16;
+    }
+}
+
 static float
 apu_sample(mst_chip_t *c, int ch, const float *prev)
 {
@@ -493,6 +586,8 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
         return 0.0f;
     if (mode < APU_16BIT_LINEAR || mode > APU_8BIT_STEREO)
         return 0.0f;
+    if (dsp_fed(c, ch, mode))
+        return c->src_out[ch & 1];
 
     uint32_t step = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8); /* 8.16 */
     uint32_t a    = apu_addr(c, ch);
@@ -541,6 +636,7 @@ mst_run_block(mst_chip_t *c, float *out)
         float        dl = 0.0f, dr = 0.0f;
 
         memset(bus, 0, sizeof(c->bus[0]));
+        src_frame(c);
         for (int k = 0; k < nact; k++) {
             int   ch = active[k];
             float s  = apu_sample(c, ch, prev);

@@ -548,10 +548,10 @@ static const device_config_t maestro_config[] = {
     // clang-format off
     {
         .name           = "dsp_ack",
-        .description    = "Answer DSP kernel status (experimental)",
+        .description    = "Emulate DSP kernel and rate converter (high-level)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
-        .default_int    = 0,
+        .default_int    = 1,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = { { 0 } },
