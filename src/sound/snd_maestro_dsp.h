@@ -48,6 +48,7 @@ struct mdsp_t {
     uint16_t latch; /* address the next pointer-mode access uses */
     uint8_t  cur;   /* current pointer (rounds 4-6) */
     uint16_t step;  /* extra pointer step set by 0B rr (round 6) */
+    uint16_t blkmove; /* offset within an A9 block copy */
     uint8_t  dp;    /* data page (BCnn) */
     uint8_t  tc;    /* bit-test flag (4n rr) */
     uint16_t reg[0x80];

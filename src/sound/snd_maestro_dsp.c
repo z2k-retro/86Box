@@ -55,6 +55,7 @@ two_word(uint16_t w)
         case 0xBE:
             return (l & 0x80) != 0;
         case 0x7B: case 0x7C: case 0x7D: case 0x7F:
+        case 0xA9:                     /* A9A0 05C0: the kernel's WaveCache refill */
             return (l & 0x80) != 0;
         default:
             return (h >= 0xE0 && h <= 0xEE) || (h >= 0xF0 && h <= 0xFE);
@@ -271,12 +272,18 @@ step(mdsp_t *d)
             d->latch  = d->ptr[d->cur];
             break;
         case 0x08:
-            d->acc &= rd(d, ea(d, l));
+            /* acc <- register rr (the kernel saves context with 081A 9075 ...
+               and loads pointer 0 with 0810). Registers 10h-17h are the
+               pointers. Round 2's "AND" reading was register 11h being 0. */
+            if (l < 0x80)
+                d->acc = ((l & 0x78) == 0x10) ? d->ptr[l & 7] : d->reg[l];
+            else
+                unknown(d, w);
             break;
         case 0x09: case 0x89:
             npc = pop(d);
             break;
-        case 0x5f: case 0xa2: case 0xa9:       /* returned with low byte 00h/80h (round 4) */
+        case 0x5f: case 0xa2:                  /* returned with low byte 00h/80h (round 4) */
             if (l == 0x00 || l == 0x80)
                 npc = pop(d);
             else
@@ -351,12 +358,12 @@ step(mdsp_t *d)
         case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
             wr(d, ea(d, l), d->ptr[h & 7]);    /* round 6: store pointer n */
             break;
-        case 0x88:
-            d->reg[l & 0x7f] = (uint16_t) d->acc;
-            if ((l & 0x78) == 0x10) {          /* round 5: 8810 then 80rr stored acc */
+        case 0x88:                              /* register rr <- acc (10h-17h: pointers) */
+            if ((l & 0x78) == 0x10) {
                 d->ptr[l & 7] = (uint16_t) d->acc;
                 d->latch      = d->ptr[d->cur];
-            }
+            } else
+                d->reg[l & 0x7f] = (uint16_t) d->acc;
             break;
         case 0x8b: mode_step(d, l); break;      /* pointer step/select, no access */
         case 0x0b:                              /* round 6: pointer step extra = [rr] (GUESS: one-shot?) */
@@ -396,6 +403,23 @@ step(mdsp_t *d)
         case 0xb9: d->acc = l; break;
         case 0xba: d->acc -= l; break;
         case 0xbc: d->dp = l; break;
+        case 0xbb:                              /* GUESS: repeat next instruction l + 1 times (BB0F before A9A0) */
+            d->rpt    = l + 1;
+            d->rpt_pc = npc;
+            break;
+        case 0xa9:
+            if (l & 0x80) {                     /* A9 mm aaaa: [aaaa++] <- [@mm] (with BB, a block copy) */
+                uint16_t src = ea(d, l);
+                uint16_t dst = w2 + d->blkmove;
+                wr(d, dst, rd(d, src));
+                d->blkmove++;
+                if (!(d->rpt && pc == d->rpt_pc && d->rpt > 1))
+                    d->blkmove = 0;
+            } else if (l == 0x00)
+                npc = pop(d);
+            else
+                unknown(d, w);
+            break;
         case 0xbe:
             if (l == 0xc5) {                    /* repeat next instruction w2 + 1 times */
                 d->rpt    = w2 + 1;
@@ -488,8 +512,10 @@ mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len)
     else if (h >= 0xe0 && h <= 0xee) P("b%02X   cc=%02X, %04X", h, l, w[1]);
     else switch (h) {
         case 0x00: P("ldp   p0, %s", op); break;
-        case 0x08: P("and   acc, %s", op); break;
-        case 0x09: case 0x89: case 0x5f: case 0xa2: case 0xa9: P("ret%02X", h); break;
+        case 0x08: P("ld    acc, r%02X", l); break;
+        case 0xa9: if (l & 0x80) P("move  [%04X+], %s", w[1], op); else P("retA9"); break;
+        case 0xbb: P("rpt   %d", l + 1); break;
+        case 0x09: case 0x89: case 0x5f: case 0xa2: P("ret%02X", h); break;
         case 0x0c: P("out   %04X, %s", w[1], op); break;
         case 0x50: P("mac   %s (+P, P=T*x)", op); break;
         case 0x51: P("msuT  %s (-P, T=x, P=T*x)", op); break;
