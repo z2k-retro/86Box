@@ -52,6 +52,7 @@ add_library(snd OBJECT
     snd_solo1.c
     snd_maestro.c
     snd_maestro_core.c
+    snd_maestro_dsp.c
     snd_covox.c
     snd_cs423x.c
     snd_imfc.cpp
