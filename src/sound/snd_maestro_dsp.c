@@ -122,35 +122,35 @@ mdsp_host_write(mdsp_t *d, int space, uint16_t addr, uint16_t val)
 }
 
 /* ------------------------------------------------------------------ operands */
-static uint16_t
-next_addr(mdsp_t *d, uint8_t m)
+/* Pointer addressing (rounds 4-6). One pointer is "current". A pointer-mode
+   operand m (>= 80h) first steps the current pointer by bits 6:4 (1 = -1,
+   2 = +1, 0/3 = none; 4-7 not understood), then, if bit 3 is set, makes
+   pointer (m & 7) current. Accesses are pipelined: an instruction uses the
+   address left by the previous pointer operation, and leaves the (new)
+   current pointer's value for the next one. */
+static void
+mode_step(mdsp_t *d, uint8_t m)
 {
-    /* Round 4/5: low bits 1-7 with bit 3 set name pointer n, which the latch
-       takes unmodified; anything else (x0-x8) works on the latch itself,
-       stepped by bits 6:4 (1 = -1, 2 = +1, 0/3 = none). Modes 4-7 send the
-       next access somewhere not yet identified (6 reached 2000h-range
-       addresses). */
-    int      n   = (m & 8) ? (m & 7) : 0;
-    int      mod = (m >> 4) & 7;
-    int      dlt = mod == 1 ? -1 : mod == 2 ? 1 : 0;
-    if (n) {
-        uint16_t a = d->ptr[n];
-        d->ptr[n] += dlt;          /* GUESS: post-modifies the pointer */
-        return a;
-    }
-    if (mod >= 4)
-        return 0xffff;             /* unknown target */
-    return d->latch + dlt;
+    int mod = (m >> 4) & 7;
+    /* round 6: 0B rr adds [rr] to the step, so 0B16 then AAA0 moved
+       pointer 4 by 1 + [1016h] */
+    if (mod == 1)
+        d->ptr[d->cur] -= 1 + d->step;
+    else if (mod == 2)
+        d->ptr[d->cur] += 1 + d->step;
+    if (m & 8)
+        d->cur = m & 7;
+    d->latch = d->ptr[d->cur];       /* modes 4-7: no visible step (round 4) */
 }
 
-/* effective address of operand rr: direct, or the latch (which then moves) */
+/* effective address of operand rr: direct, or the latched address */
 static uint16_t
 ea(mdsp_t *d, uint8_t rr)
 {
     if (rr < 0x80)
         return (uint16_t) (d->dp * 0x80 + rr);
     uint16_t a = d->latch;
-    d->latch   = next_addr(d, rr);
+    mode_step(d, rr);
     return a;
 }
 
@@ -213,11 +213,15 @@ mdsp_reset(mdsp_t *d)
        probe runs), so only the flow-control state is cleared here. */
     d->pc      = 0;
     d->dp      = 0;     /* round 2: without BCnn, direct writes went nowhere */
-    d->latch   = 0;     /* round 5: 80rr stored 0 unless the latch was set first */
+    d->ptr[0]  = 0;     /* round 5: 80rr (store pointer 0) gave 0 unless it was set first */
+    d->cur     = 0;
+    d->step    = 0;
+    d->latch   = 0;
     d->sp      = 0;
     d->rpt     = 0;
     d->blk     = 0;
     d->running = 1;
+    d->waiting = 0;
 }
 
 /* ------------------------------------------------------------------ execute */
@@ -242,7 +246,7 @@ step(mdsp_t *d)
         d->tc = (rd(d, ea(d, l)) >> (15 - (h & 15))) & 1;
     } else if (h >= 0x01 && h <= 0x07) {        /* pointer n <- [rr] */
         d->ptr[h] = rd(d, ea(d, l));
-        d->latch  = d->ptr[0];
+        d->latch  = d->ptr[d->cur];
     } else if (h >= 0x90 && h <= 0x97) {        /* store low word of acc << n */
         wr(d, ea(d, l), (uint16_t) ((uint32_t) d->acc << (h & 7)));
     } else if (h >= 0x98 && h <= 0x9f) {        /* store high word of acc << n */
@@ -264,7 +268,7 @@ step(mdsp_t *d)
     } else switch (h) {
         case 0x00:
             d->ptr[0] = rd(d, ea(d, l));
-            d->latch  = d->ptr[0];
+            d->latch  = d->ptr[d->cur];
             break;
         case 0x08:
             d->acc &= rd(d, ea(d, l));
@@ -299,11 +303,14 @@ step(mdsp_t *d)
             (void) ad;
             break;
         }
-        case 0x60: d->acc += sx(rd(d, ea(d, l))) + 1; break;   /* GUESS: with carry set */
+        case 0x60: d->acc += sx(rd(d, ea(d, l))); break;
         case 0x61: d->acc += (int32_t) ((uint32_t) rd(d, ea(d, l)) << 16); break;
-        case 0x62: case 0x63: case 0x6c: case 0x6d:
+        case 0x62: case 0x63:
             d->acc += sx(rd(d, ea(d, l))); break;
-        case 0x64: case 0x66: case 0x67:
+        case 0x6c: d->acc ^= rd(d, ea(d, l)); break;   /* round 6: XOR */
+        case 0x6d: d->acc |= rd(d, ea(d, l)); break;   /* round 6: OR */
+        case 0x64: d->acc -= sx(rd(d, ea(d, l))) + 1; break;   /* round 6: acc + ~x */
+        case 0x66: case 0x67:
             d->acc -= sx(rd(d, ea(d, l))); break;
         case 0x65: d->acc -= (int32_t) ((uint32_t) rd(d, ea(d, l)) << 16); break;
         case 0x68: (void) ea(d, l); d->acc = 0x8000; break;
@@ -317,21 +324,70 @@ step(mdsp_t *d)
         case 0x70: (void) ea(d, l); d->acc += d->p; break;
         case 0x71: (void) ea(d, l); d->acc = d->p; break;
         case 0x72: a = ea(d, l); d->acc += d->p; wr(d, a + 1, rd(d, a)); break;
+        case 0x77: case 0xab: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
         case 0x74: (void) ea(d, l); d->acc -= d->p; break;
         case 0x79: npc = w2; break;             /* JMP */
+        case 0x7b:                              /* round 6: branch if the current pointer was non-zero, then step it */
+            if (l & 0x80) {
+                uint16_t old = d->ptr[d->cur];
+                if (l & 8) {
+                    mode_step(d, (uint8_t) (l & 0x8f));      /* select first */
+                    old = d->ptr[d->cur];
+                    mode_step(d, (uint8_t) (l & 0xf0));
+                } else
+                    mode_step(d, l);
+                if (old != 0)
+                    npc = w2;
+            } else
+                unknown(d, w);
+            break;
         case 0x7a: push(d, npc); npc = w2; break; /* CALL */
         case 0x80:
-            /* stores the pointer latch: the kernel's S/PDIF routine does
-               0CA0 (out via the latch, +1) then 8068 to keep its buffer
-               position (data 1068h, which ESMGR seeds with 1069h) */
-            wr(d, ea(d, l), d->latch);
+            /* store pointer 0 (81-87: pointers 1-7, round 6). The kernel's
+               S/PDIF routine does 0CA0 (OUT through pointer 0, then +1) and
+               8068 to keep its buffer position at data 1068h. */
+            wr(d, ea(d, l), d->ptr[0]);
+            break;
+        case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
+            wr(d, ea(d, l), d->ptr[h & 7]);    /* round 6: store pointer n */
             break;
         case 0x88:
             d->reg[l & 0x7f] = (uint16_t) d->acc;
-            if ((l & 0x7f) == 0x10)            /* round 5: 8810 then 80rr stored acc */
-                d->latch = (uint16_t) d->acc;
+            if ((l & 0x78) == 0x10) {          /* round 5: 8810 then 80rr stored acc */
+                d->ptr[l & 7] = (uint16_t) d->acc;
+                d->latch      = d->ptr[d->cur];
+            }
             break;
-        case 0x8b: (void) ea(d, l); break;      /* move the latch only */
+        case 0x8b: mode_step(d, l); break;      /* pointer step/select, no access */
+        case 0x0b:                              /* round 6: pointer step extra = [rr] (GUESS: one-shot?) */
+            d->step = rd(d, ea(d, l));
+            break;
+        case 0x78:                              /* round 6: current pointer += ii */
+            d->ptr[d->cur] += l;
+            d->latch = d->ptr[d->cur];
+            break;
+        case 0xa0:                              /* round 2/6: doubles acc with a pointer operand only */
+            if (l >= 0x80) {
+                (void) ea(d, l);
+                d->acc <<= 1;
+            }
+            break;
+        case 0x75:                              /* round 6: P high word <- [rr] */
+            d->p = (int32_t) (((uint32_t) rd(d, ea(d, l)) << 16) | ((uint32_t) d->p & 0xffff));
+            break;
+        case 0x8c: case 0x8d: case 0xa4:        /* round 6: store an internal register (0 in tests) */
+            wr(d, ea(d, l), 0);
+            break;
+        case 0xa6: case 0xac:                   /* round 6: store an internal register (FFFFh in tests) */
+            wr(d, ea(d, l), 0xffff);
+            break;
+        case 0x0d: case 0x0e:
+            /* Round 6: the test program stopped here (no state dump). The
+               kernel uses 0D3C/0D7E after storing a flag, so this is probably
+               "wait for an event". GUESS: stall until an interrupt. */
+            d->waiting = 1;
+            npc = pc + len;
+            break;
         case 0xae: wr(d, ea(d, l), w2); break;
         case 0xaf:
             wr(d, ea(d, l), d->host.io_in ? d->host.io_in(d->host.priv, w2) : 0);
@@ -348,12 +404,22 @@ step(mdsp_t *d)
                 d->blk       = d->reg[0x09] + 1;
                 d->blk_start = npc;
                 d->blk_end   = w2;
-            } else if (l == 0x11) {
-                d->acc += 1;
-            } else if (l == 0x12 || l == 0x81) {
-                d->acc = 0;
+            } else if (l == 0x01) {
+                d->acc = ~d->acc;               /* round 6 */
+            } else if (l == 0x02) {
+                d->acc = -d->acc;
+            } else if (l == 0x03 || l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f || l == 0x59) {
+                d->acc = 0;                     /* GUESS for 59/1C-1F: they cleared acc in round 6 */
+            } else if (l == 0x09 || l == 0x0c || l == 0x14 || l == 0x16) {
+                d->acc <<= 1;
+            } else if (l == 0x0a || l == 0x0d || l == 0x15 || l == 0x17) {
+                d->acc >>= 1;
+            } else if (l == 0x19) {
+                d->acc -= 1;
+            } else if (l == 0x20 || l == 0x21 || l == 0x30 || l == 0x38 || l == 0x3a || l == 0x3d || (l >= 0x60 && l < 0x80)) {
+                d->waiting = 1;                 /* round 6: stopped the program, like 0D/0E */
             } else if (!(l & 0x80)) {
-                /* BE40/41/43/47/59 etc.: control bits, not modelled */
+                /* BE04/10/1E/40/41/43/47 etc.: no visible effect on acc */
             } else
                 unknown(d, w);
             break;
@@ -393,7 +459,7 @@ int
 mdsp_run(mdsp_t *d, int n)
 {
     int i;
-    for (i = 0; i < n && d->running; i++)
+    for (i = 0; i < n && d->running && !d->waiting; i++)
         step(d);
     return i;
 }
@@ -443,6 +509,7 @@ mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len)
         case 0x79: P("jmp   %04X", w[1]); break;
         case 0x7a: P("call  %04X", w[1]); break;
         case 0x80: P("st    %s, latch", op); break;
+        case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87: P("stp   %s, p%d", op, h & 7); break;
         case 0x88: P("mov   r%02X, acc", l); break;
         case 0x8b: P("lea   %s", op); break;
         case 0xae: P("st    %s, #%04X", op, w[1]); break;

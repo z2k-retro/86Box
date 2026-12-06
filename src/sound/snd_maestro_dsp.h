@@ -46,6 +46,8 @@ struct mdsp_t {
     int16_t  t;     /* multiplier input */
     uint16_t ptr[8];
     uint16_t latch; /* address the next pointer-mode access uses */
+    uint8_t  cur;   /* current pointer (rounds 4-6) */
+    uint16_t step;  /* extra pointer step set by 0B rr (round 6) */
     uint8_t  dp;    /* data page (BCnn) */
     uint8_t  tc;    /* bit-test flag (4n rr) */
     uint16_t reg[0x80];
@@ -59,6 +61,7 @@ struct mdsp_t {
     uint16_t blk_start, blk_end;
 
     int      running;
+    int      waiting;    /* stalled in 0D/0E/BE2x-style wait until an interrupt */
     uint32_t unknown_seen[256 / 32];   /* opcode high bytes executed but not modelled */
     uint64_t steps;
 };
