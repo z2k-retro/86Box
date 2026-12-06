@@ -506,7 +506,7 @@ maestro_init(const device_t *info)
     timer_add(&dev->bob_timer, maestro_bob_timer, dev, 0);
 
     dev->chip = mst_create(&host);
-    mst_set_dsp_ack(dev->chip, device_get_config_int("dsp_ack"));
+    mst_set_dsp_mode(dev->chip, device_get_config_int("dsp_ack"));
 
     maestro_pci_init_regs(dev);
     pci_add_card(PCI_ADD_NORMAL, maestro_pci_read, maestro_pci_write, dev, &dev->pci_slot);
@@ -548,13 +548,18 @@ static const device_config_t maestro_config[] = {
     // clang-format off
     {
         .name           = "dsp_ack",
-        .description    = "Emulate DSP kernel and rate converter (high-level)",
-        .type           = CONFIG_BINARY,
+        .description    = "DSP (rate converter for system sounds, DOS FM)",
+        .type           = CONFIG_SELECTION,
         .default_string = NULL,
         .default_int    = 1,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = { { 0 } },
+        .selection      = {
+            { .description = "Off",                            .value = 0 },
+            { .description = "High-level stand-in",            .value = 1 },
+            { .description = "Emulated DSP (experimental)",    .value = 2 },
+            { .description = ""                                           }
+        },
         .bios           = { { 0 } }
     },
     {

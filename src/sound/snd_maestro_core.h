@@ -54,9 +54,14 @@ extern void        mst_reset(mst_chip_t *c);
 extern uint32_t mst_io_read(mst_chip_t *c, uint32_t addr, int len);
 extern void     mst_io_write(mst_chip_t *c, uint32_t addr, uint32_t val, int len);
 
-/* Answer ESMGR's DSP-kernel "done" flags as a running kernel would (the DSP
-   itself is not emulated). */
-extern void mst_set_dsp_ack(mst_chip_t *c, int on);
+/* What stands in for the DSP (ASSP):
+   MST_DSP_OFF       nothing runs; DSP-fed channels are silent
+   MST_DSP_HLE       ESMGR's "done" flags answered, its rate converter done in C
+   MST_DSP_EMULATED  the uploaded DSP programs run in the interpreter */
+#define MST_DSP_OFF      0
+#define MST_DSP_HLE      1
+#define MST_DSP_EMULATED 2
+extern void mst_set_dsp_mode(mst_chip_t *c, int mode);
 
 /* Called when the timer armed through host->timer_arm runs out. */
 extern void mst_timer_expired(mst_chip_t *c);
@@ -73,6 +78,7 @@ extern void mst_run_block(mst_chip_t *c, float *out);
 /* Diagnostics. */
 extern int      mst_debug_active_apus(const mst_chip_t *c);
 extern uint16_t mst_debug_apu_reg(const mst_chip_t *c, int apu, int reg);
+extern void    *mst_debug_dsp(mst_chip_t *c); /* the mdsp_t */
 extern uint16_t mst_debug_assp_word(const mst_chip_t *c, int space, uint32_t addr);
 
 #endif

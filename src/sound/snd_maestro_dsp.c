@@ -77,7 +77,7 @@ dmem(mdsp_t *d, uint16_t a)
     if (a >= 0x2000 && a < 0x2400)
         return &d->data[a];
     if (a >= 0x0400 && a < 0x0600) /* WaveCache window (datasheet table 7) */
-        return &d->data[a];
+        return d->wcache ? &d->wcache[a - 0x0400] : &d->data[a];
     return NULL;
 }
 
@@ -129,6 +129,33 @@ mdsp_host_write(mdsp_t *d, int space, uint16_t addr, uint16_t val)
    pointer (m & 7) current. Accesses are pipelined: an instruction uses the
    address left by the previous pointer operation, and leaves the (new)
    current pointer's value for the next one. */
+/* Circular buffers (worked out from ESMGR's code, not probed): registers
+   1Ah/1Bh and 1Ch/1Dh hold the first and last word of rings A and B.
+   Register 1Eh bit 3 puts pointer (bits 2-0) in ring A, bit 7 pointer
+   (bits 6-4) in ring B. The kernel's DMA handler sets 08h (pointer 0 in the
+   input ring); the rate converter CBh (pointers 3 and 4 in its left and
+   right history rings) and 0Bh (pointer 3 in its output ring). */
+static void
+ring_wrap(mdsp_t *d, int n)
+{
+    uint16_t cfg = d->reg[0x1e];
+    for (int r = 0; r < 2; r++) {
+        uint16_t sel = cfg >> (r * 4);
+        if (!(sel & 8) || (sel & 7) != n)
+            continue;
+        uint16_t lo = d->reg[0x1a + r * 2], hi = d->reg[0x1b + r * 2];
+        if (hi < lo)
+            continue;
+        uint16_t size = hi - lo + 1;
+        int32_t  p    = d->ptr[n];
+        while (p > hi)
+            p -= size;
+        while (p < lo)
+            p += size;
+        d->ptr[n] = (uint16_t) p;
+    }
+}
+
 static void
 mode_step(mdsp_t *d, uint8_t m)
 {
@@ -136,9 +163,11 @@ mode_step(mdsp_t *d, uint8_t m)
     /* round 6: 0B rr adds [rr] to the step, so 0B16 then AAA0 moved
        pointer 4 by 1 + [1016h] */
     if (mod == 1)
-        d->ptr[d->cur] -= 1 + d->step;
+        d->ptr[d->cur] -= 1;
     else if (mod == 2)
-        d->ptr[d->cur] += 1 + d->step;
+        d->ptr[d->cur] += 1;
+    if (mod == 1 || mod == 2)
+        ring_wrap(d, d->cur);
     if (m & 8)
         d->cur = m & 7;
     d->latch = d->ptr[d->cur];       /* modes 4-7: no visible step (round 4) */
@@ -369,8 +398,14 @@ step(mdsp_t *d)
             default:
                 take = 0; break;                /* E4-E7, EA, EE: never on acc */
         }
-        if (take)
+        if (take) {
+            /* EB is a conditional CALL: every EB target in the kernel and the
+               rate converter ends in a return (found running ESMGR's code;
+               the probes only saw where it went) */
+            if (h == 0xeb)
+                push(d, npc);
             npc = w2;
+        }
     } else switch (h) {
         case 0x00:
             d->ptr[0] = rd(d, ea(d, l));
@@ -439,17 +474,46 @@ step(mdsp_t *d)
         case 0x71: (void) ea(d, l); d->acc = d->p; break;
         case 0x72: a = ea(d, l); d->acc += d->p; wr(d, a + 1, rd(d, a)); break;
         case 0x77: case 0xab: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
+        case 0xaa:
+            /* AA mm: multiply-accumulate over step + 1 taps (0B rr sets the
+               step; round 6: 0B16 then AAA0 moved the pointer by 1 + [1016h]).
+               Data through the latched pointer, which steps (and wraps in
+               its ring) per tap; coefficients from program memory at
+               register 1Fh. Worked out from ESMGR's rate converter: 60-word
+               history rings, r1F stepping 60 words through a 13 x 60
+               coefficient table (Q1.14, each phase sums to 4000h), output
+               taken as the high word. GUESS: the scaling (product << 2) and
+               tap order; BE04/BE1E/BE10 after it are not modelled. */
+            if (l & 0x80) {
+                int     n  = d->step + 1, k;
+                int     pn = d->cur;
+                int64_t s  = 0;
+                uint16_t cp = d->reg[0x1f];
+                for (k = 0; k < n; k++) {
+                    s += (int64_t) (int16_t) rd(d, d->ptr[pn]) * (int16_t) d->prog[(cp + k) & (MDSP_PROG_WORDS - 1)];
+                    d->ptr[pn]++;
+                    ring_wrap(d, pn);
+                }
+                d->acc += (int32_t) (s << 2);
+                d->step = 0;
+                mode_step(d, (uint8_t) (l & 0x8f));   /* select, no further step */
+            } else
+                unknown(d, w);
+            break;
         case 0x74: (void) ea(d, l); d->acc -= d->p; break;
         case 0x79: npc = w2; break;             /* JMP */
         case 0x7b:
-            /* Rounds 6-7: 7B mm aaaa is a counted loop. Like any mode byte it
-               steps the current pointer, then selects pointer (mm & 7) if bit 3
-               is set; it branches if the (new) current pointer is non-zero.
-               Round 7: entering a 7B9F loop with pointer 0 current left
-               pointer 0 one lower, so the step comes before the select. */
+            /* 7B mm aaaa, a counted loop: steps the current pointer like any
+               mode byte (then selects pointer mm & 7 if bit 3 is set) and
+               branches if the stepped pointer was non-zero before the step.
+               The rate converter does lea @p7, 7B98 (p7 counts, p0 is
+               selected for the loop body); round 7's 7B9F delay entered with
+               pointer 0 current and left it one lower. */
             if (l & 0x80) {
+                int      n   = d->cur;
+                uint16_t old = d->ptr[n];
                 mode_step(d, l);
-                if (d->ptr[d->cur] != 0 || (l & 0x70) == 0)
+                if (old != 0)
                     npc = w2;
             } else
                 unknown(d, w);
@@ -553,13 +617,20 @@ step(mdsp_t *d)
                 npc = pop(d);                   /* round 8: return from interrupt, interrupts on */
                 irq_return(d);
                 d->ie = 1;
+            } else if (l == 0x30) {
+                /* Call the address in acc. The kernel's main loop walks a
+                   task list (1020h: 0800h = the rate converter), loads each
+                   entry into acc and does BE30; the converter ends in EF00.
+                   Probes that "woke" BE30 had called whatever acc held. */
+                push(d, npc);
+                npc = (uint16_t) (d->acc & 0x0fff);
             } else if (l == 0x40) {
                 if (!d->ie)
                     d->ie_delay = 2;            /* round 8: BE41 BE40 BE41 let nothing in */
                 d->ie = 1;                      /* round 7 */
             } else if (l == 0x41) {
                 d->ie = 0;
-            } else if (l == 0x20 || l == 0x21 || l == 0x30 || l == 0x38 || l == 0x3a || l == 0x3d || (l >= 0x60 && l < 0x80)) {
+            } else if (l == 0x20 || l == 0x21 || l == 0x38 || l == 0x3a || l == 0x3d || (l >= 0x60 && l < 0x80)) {
                 /* Rounds 6-8: wait until an interrupt is taken (never, with
                    interrupts off). The kernel idles in BE30. BE38 never woke
                    in round 7; the others woke but resumed oddly on the real
@@ -571,7 +642,21 @@ step(mdsp_t *d)
                 unknown(d, w);
             break;
         case 0xbf:
-            if (l & 0x80)
+            if (l >= 0x80 && l < 0xe0) {
+                /* BF8n-BFDn nnnn: acc op (imm << n). 8 load (round 2);
+                   9 add, A subtract, B AND, C OR, D XOR from the kernel:
+                   BFB0 403F masks the DMA word, BFC0 0200 sets a flag bit,
+                   BFD0 0001 toggles 107Eh, BFA0 0AC4 is a counter limit. */
+                int32_t im = sx(w2) << (l & 15);
+                switch (l >> 4) {
+                    case 0x8: d->acc = im; break;
+                    case 0x9: d->acc += im; break;
+                    case 0xa: d->acc -= im; break;
+                    case 0xb: d->acc &= im; break;
+                    case 0xc: d->acc |= im; break;
+                    case 0xd: d->acc ^= im; break;
+                }
+            } else if (l & 0x80)
                 d->acc = sx(w2) << (l & 15);
             else if ((l & 0xf8) == 0x08) {      /* BF08+n: pointer n <- imm (kernel: BF09 1000 then 69A9) */
                 d->ptr[l & 7] = w2;
@@ -624,6 +709,8 @@ mdsp_run(mdsp_t *d, int n)
                 break;                  /* nothing can wake it inside this call */
             continue;
         }
+        if (d->host.trace)
+            d->host.trace(d->host.priv, d);
         step(d);
     }
     return i;

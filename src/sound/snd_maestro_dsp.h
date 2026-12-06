@@ -34,6 +34,7 @@ typedef struct mdsp_host_t {
     /* DSP DMA (OUT 4000h/4001h/4002h): 32 bytes at a host byte address */
     void (*dma_read)(void *priv, uint32_t addr, uint8_t *buf, int n);
     void (*dma_write)(void *priv, uint32_t addr, const uint8_t *buf, int n);
+    void (*trace)(void *priv, const struct mdsp_t *d);   /* debugging: before each instruction */
 } mdsp_host_t;
 
 /* Timing measured on the MX400 (probe round 8): about 19 million
@@ -41,7 +42,7 @@ typedef struct mdsp_host_t {
    instructions after the 4002h write; the end-of-DMA interrupt comes much
    later (not within ~500 instructions, but within ~2500). */
 #define MDSP_DMA_DATA_DELAY 24
-#define MDSP_DMA_IRQ_DELAY  1000
+#define MDSP_DMA_IRQ_DELAY  200
 #define MDSP_IRQ_DMA        7
 
 struct mdsp_t {
@@ -49,6 +50,7 @@ struct mdsp_t {
 
     uint16_t prog[MDSP_PROG_WORDS];
     uint16_t data[MDSP_DATA_WORDS];  /* DSP data space 0000h-3FFFh */
+    uint16_t *wcache;                /* if set: the chip's WaveCache, seen at data 0400h-05FFh */
 
     /* architectural state */
     uint16_t pc;

@@ -39,6 +39,7 @@
 #include <string.h>
 
 #include "snd_maestro_core.h"
+#include "snd_maestro_dsp.h"
 
 /* I/O register offsets */
 #define IO_IDR_DATA      0x00
@@ -168,16 +169,21 @@ struct mst_chip_t {
     uint16_t gpio_data, gpio_mask, gpio_dir;
 
     uint32_t assp_index; /* word address in bits 15-0, space in bits 17-16 */
-    uint16_t assp_prog[0x10000];
-    uint16_t assp_data[0x10000];
     uint8_t  assp_host_irq;
+
+    /* The DSP (ASSP). Its memory is the host's view through 80h-84h in
+       every mode; it only executes in MST_DSP_EMULATED. */
+    mdsp_t   dsp;
+    int      dsp_mode;
+    int      dsp_on;          /* control B bit 0 as last seen */
+    uint16_t fm_line[3][16];  /* DSP-fed channel pairs 56/57, 58/59, 60/61: line being played */
+    int      fm_pos[3];
 
     double   bob_period_us;
 
     float    bus[2][NR_BUSES]; /* submix buses: [cur ^ 1] holds the last frame */
     int      bus_cur;
 
-    int      dsp_ack;    /* stand-in for the DSP kernel's "done" flags */
 
     /* high-level stand-in for the DSP's rate-converter overlay (src_frame) */
     int      src_on;
@@ -493,6 +499,8 @@ apu_next(const mst_chip_t *c, int ch, uint32_t a)
    that half second droned on the left. In every real-card session the
    driver only ever runs these channels as 16-bit mono (401Fh) DSP players,
    never as DirectSound voices, so the channel number and mode decide. */
+static float fm_sample(mst_chip_t *c, int ch);
+
 static int
 dsp_fed(const mst_chip_t *c, int ch, int mode)
 {
@@ -527,8 +535,8 @@ src_read(mst_chip_t *c, uint32_t addr)
 static void
 src_frame(mst_chip_t *c)
 {
-    const uint16_t *d   = c->assp_data;
-    int             run = (c->io[IO_ASSP_CTRL_B] & 1) && d[0x1020] == 0x0800 && d[0x2000] == 1;
+    const uint16_t *d   = c->dsp.data;
+    int             run = c->dsp_mode == MST_DSP_HLE && (c->io[IO_ASSP_CTRL_B] & 1) && d[0x1020] == 0x0800 && d[0x2000] == 1;
 
     if (!run) {
         c->src_on     = 0;
@@ -567,8 +575,8 @@ src_frame(mst_chip_t *c)
         c->assp_hle_pos = p;
         /* the position the driver polls moves in 32-byte DMA steps */
         uint32_t rep = p & ~(uint32_t) 0x1f;
-        c->assp_data[0x2005] = rep & 0xffff;
-        c->assp_data[0x2006] = rep >> 16;
+        c->dsp.data[0x2005] = rep & 0xffff;
+        c->dsp.data[0x2006] = rep >> 16;
     }
 }
 
@@ -592,8 +600,11 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
         return 0.0f;
     if (mode < APU_16BIT_LINEAR || mode > APU_8BIT_STEREO)
         return 0.0f;
-    if (dsp_fed(c, ch, mode))
+    if (dsp_fed(c, ch, mode)) {
+        if (c->dsp_mode == MST_DSP_EMULATED)
+            return fm_sample(c, ch);
         return c->src_out[ch & 1];
+    }
 
     uint32_t step = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8); /* 8.16 */
     uint32_t a    = apu_addr(c, ch);
@@ -621,6 +632,94 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
     return s0 + (s1 - s0) * f;
 }
 
+/* DSP-fed channels with the emulated DSP.
+   The kernel's interrupts 8/9/10 ("FM channel 57/59/61", datasheet table 10)
+   refill channel pairs 56/57, 58/59 and 60/61: each handler mixes 16 words
+   and copies them into the pair's WaveCache words (DSP data 05C0h/05D0h/
+   05E0h = WaveCache 1C0h/1D0h/1E0h). GUESS (not measured): the 16 words are
+   8 interleaved frames, even words for the even channel, and the pair asks
+   for the next 16 every 8 frames. The line is taken over when the request
+   goes out, so the DSP has 8 frames to refill it. */
+#define FM_FRAMES      8
+#define FM_IRQ_BASE    8
+
+static float
+fm_sample(mst_chip_t *c, int ch)
+{
+    int p = (ch - 56) >> 1;
+    return (float) (int16_t) c->fm_line[p][c->fm_pos[p] * 2 + (ch & 1)] / 32768.0f;
+}
+
+static void
+fm_frame(mst_chip_t *c)
+{
+    for (int p = 0; p < 3; p++) {
+        int a = 56 + p * 2, b = a + 1;
+        int ma = (c->apu[a][0] >> 4) & 0xf, mb = (c->apu[b][0] >> 4) & 0xf;
+        if (!((c->rt[a].running && dsp_fed(c, a, ma)) || (c->rt[b].running && dsp_fed(c, b, mb))))
+            continue;
+        if (++c->fm_pos[p] >= FM_FRAMES) {
+            c->fm_pos[p] = 0;
+            memcpy(c->fm_line[p], &c->wc[0x1c0 + p * 16], sizeof(c->fm_line[p]));
+            mdsp_irq(&c->dsp, FM_IRQ_BASE + p);
+        }
+    }
+}
+
+/* about 19 million DSP instructions a second (probe round 8) */
+#define DSP_STEPS_PER_FRAME 398
+
+static void
+dsp_frame(mst_chip_t *c)
+{
+    if (c->dsp_mode != MST_DSP_EMULATED || !(c->io[IO_ASSP_CTRL_B] & 1))
+        return;
+    fm_frame(c);
+    mdsp_run(&c->dsp, DSP_STEPS_PER_FRAME);
+}
+
+static uint16_t
+dsp_io_in(void *priv, uint16_t port)
+{
+    (void) priv;
+    (void) port;
+    return 0;     /* ring bus, ADC, I2S, S/PDIF inputs: nothing connected */
+}
+
+static void
+dsp_io_out(void *priv, uint16_t port, uint16_t val)
+{
+    mst_chip_t *c = priv;
+    if ((port & 0xf000) == 0x5000) {    /* table 8: ASSP-to-host IRQ */
+        c->assp_host_irq |= val & 0xff;
+        if (c->assp_host_irq)
+            mst_ext_irq(c, HSTAT_ASSP, 1);
+    }
+    /* ring bus out, S/PDIF, DSP serial, stop clock: not modelled */
+}
+
+static void
+dsp_dma_read(void *priv, uint32_t addr, uint8_t *buf, int n)
+{
+    mst_chip_t *c = priv;
+    if (c->host.mem_read)
+        c->host.mem_read(c->host.priv, addr, buf, n);
+}
+
+static void
+dsp_dma_write(void *priv, uint32_t addr, const uint8_t *buf, int n)
+{
+    mst_chip_t *c = priv;
+    if (c->host.mem_write)
+        c->host.mem_write(c->host.priv, addr, buf, n);
+}
+
+static void
+dsp_log(void *priv, const char *msg)
+{
+    mst_log((mst_chip_t *) priv, "%s", msg);
+}
+
 /* Ring bus destination (0x34): bits 6-4 DirectSound destination, 2-0 ASSP
    destination; 1 = DAC (data sheet; Linux writes 0xc090). */
 #define RB_DEST_DAC 1
@@ -643,6 +742,7 @@ mst_run_block(mst_chip_t *c, float *out)
 
         memset(bus, 0, sizeof(c->bus[0]));
         src_frame(c);
+        dsp_frame(c);
         for (int k = 0; k < nact; k++) {
             int   ch = active[k];
             float s  = apu_sample(c, ch, prev);
@@ -714,13 +814,18 @@ idr_write(mst_chip_t *c, int idx, uint16_t val)
 /* ASSP memory ports                                                   */
 /* ------------------------------------------------------------------ */
 
-static uint16_t *
-assp_word(mst_chip_t *c)
+static uint16_t
+assp_rd(mst_chip_t *c)
 {
-    int      space = (c->assp_index >> 16) & 3;
-    uint16_t a     = c->assp_index & 0xffff;
+    int space = (c->assp_index >> 16) & 3;
+    return mdsp_host_read(&c->dsp, space == ASSP_SPACE_PROG ? 2 : 3, c->assp_index & 0xffff);
+}
 
-    return (space == ASSP_SPACE_PROG) ? &c->assp_prog[a] : &c->assp_data[a];
+static void
+assp_wr(mst_chip_t *c, uint16_t v)
+{
+    int space = (c->assp_index >> 16) & 3;
+    mdsp_host_write(&c->dsp, space == ASSP_SPACE_PROG ? 2 : 3, c->assp_index & 0xffff, v);
 }
 
 static void
@@ -756,6 +861,8 @@ reset_chip(mst_chip_t *c)
     c->gpio_data = c->gpio_mask = c->gpio_dir = 0;
     c->assp_index    = 0;
     c->assp_host_irq = 0;
+    c->dsp_on        = 0;
+    c->dsp.running   = 0;
     update_bob(c);
     update_irq(c);
 }
@@ -923,8 +1030,15 @@ io_write8(mst_chip_t *c, uint32_t a, uint8_t v)
                 mst_ext_irq(c, HSTAT_ASSP, 0);
             return;
         case IO_ASSP_HOSTW_DA:
-            /* would interrupt the ASSP; nothing runs there yet */
+            /* Datasheet: interrupts the ASSP. Probe round 7 saw no DSP
+               interrupt from it on the MX400; ESMGR does not use it. */
             c->io[a] = v;
+            return;
+        case IO_ASSP_CTRL_B:
+            c->io[a] = v;
+            if ((v & 1) && !c->dsp_on)
+                mdsp_reset(&c->dsp);        /* start at 0000h */
+            c->dsp_on = v & 1;
             return;
         default:
             break;
@@ -947,9 +1061,9 @@ io_write8(mst_chip_t *c, uint32_t a, uint8_t v)
 }
 
 void
-mst_set_dsp_ack(mst_chip_t *c, int on)
+mst_set_dsp_mode(mst_chip_t *c, int mode)
 {
-    c->dsp_ack = on;
+    c->dsp_mode = mode;
 }
 
 uint32_t
@@ -958,12 +1072,12 @@ mst_io_read(mst_chip_t *c, uint32_t addr, int len)
     addr &= MST_IO_SIZE - 1;
 
     if (addr == IO_ASSP_DATA) {
-        uint32_t v = *assp_word(c);
-        /* The DSP itself is not emulated. With dsp_ack on, the words that
-           ESMGR reads back from the running kernel as "done" flags (data
-           1039h/103Bh/103Dh, 1 on a real MX400 every time) read as 1 while
-           the DSP is out of reset (control B bit 0). */
-        if (c->dsp_ack && ((c->assp_index >> 16) & 3) == ASSP_SPACE_DATA && (c->io[IO_ASSP_CTRL_B] & 1)) {
+        uint32_t v = assp_rd(c);
+        /* With the high-level stand-in, the words that ESMGR reads back from
+           the running kernel as "done" flags (data 1039h/103Bh/103Dh, 1 on a
+           real MX400 every time) read as 1 while the DSP is out of reset
+           (control B bit 0). The emulated DSP sets them itself. */
+        if (c->dsp_mode == MST_DSP_HLE && ((c->assp_index >> 16) & 3) == ASSP_SPACE_DATA && (c->io[IO_ASSP_CTRL_B] & 1)) {
             uint16_t a = c->assp_index & 0xffff;
             if (a == 0x1039 || a == 0x103b || a == 0x103d)
                 v = 1;
@@ -991,7 +1105,7 @@ mst_io_write(mst_chip_t *c, uint32_t addr, uint32_t val, int len)
     addr &= MST_IO_SIZE - 1;
 
     if (addr == IO_ASSP_DATA) {
-        *assp_word(c) = val & 0xffff;
+        assp_wr(c, val & 0xffff);
         assp_advance(c);
         return;
     }
@@ -1035,6 +1149,13 @@ mst_create(const mst_host_t *host)
     mst_chip_t *c = calloc(1, sizeof(mst_chip_t));
 
     c->host = *host;
+    c->dsp.host.priv      = c;
+    c->dsp.host.io_in     = dsp_io_in;
+    c->dsp.host.io_out    = dsp_io_out;
+    c->dsp.host.dma_read  = dsp_dma_read;
+    c->dsp.host.dma_write = dsp_dma_write;
+    c->dsp.host.log       = dsp_log;
+    c->dsp.wcache         = c->wc;
     mst_reset(c);
     return c;
 }
@@ -1064,5 +1185,11 @@ mst_debug_apu_reg(const mst_chip_t *c, int apu, int reg)
 uint16_t
 mst_debug_assp_word(const mst_chip_t *c, int space, uint32_t addr)
 {
-    return (space == ASSP_SPACE_PROG) ? c->assp_prog[addr & 0xffff] : c->assp_data[addr & 0xffff];
+    return mdsp_host_read((mdsp_t *) &c->dsp, space == ASSP_SPACE_PROG ? 2 : 3, addr & 0xffff);
+}
+
+void *
+mst_debug_dsp(mst_chip_t *c)
+{
+    return &c->dsp;
 }
