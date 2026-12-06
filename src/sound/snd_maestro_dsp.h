@@ -84,6 +84,9 @@ struct mdsp_t {
     int      depth;      /* handlers entered and not yet returned from */
     int32_t  sv_acc[16]; /* acc and page come back after a handler (round 7 ctx) */
     uint8_t  sv_dp[16];
+    uint16_t sv_latch[16], sv_step[16], sv_blk_start[16], sv_blk_end[16];
+    uint8_t  sv_cur[16], sv_tc[16];
+    int      sv_blk[16];
     uint16_t sv_sp[16];  /* call depth at entry, to tell an interrupt frame on EF */
 
     /* DMA unit */

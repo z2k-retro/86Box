@@ -335,6 +335,19 @@ take_irq(mdsp_t *d)
     if (d->depth < 16) {
         d->sv_acc[d->depth] = d->acc;
         d->sv_dp[d->depth]  = d->dp;
+        /* Not probed: the pipeline and loop state must survive too. An
+           end-of-DMA interrupt taken inside the rate converter's block-copy
+           loop (BEC6) otherwise resumes with the handler's latch, pointer
+           selection and loop count, which shifted its output ring by a word
+           (left and right swapped) in the gha7 trace replay. */
+        d->sv_latch[d->depth]     = d->latch;
+        d->sv_cur[d->depth]       = d->cur;
+        d->sv_tc[d->depth]        = d->tc;
+        d->sv_step[d->depth]      = d->step;
+        d->sv_blk[d->depth]       = d->blk;
+        d->sv_blk_start[d->depth] = d->blk_start;
+        d->sv_blk_end[d->depth]   = d->blk_end;
+        d->blk                    = 0;
         d->sv_sp[d->depth]  = (uint16_t) d->sp;
     }
     d->depth++;
@@ -352,8 +365,15 @@ irq_return(mdsp_t *d)
 {
     d->depth--;
     if (d->depth >= 0 && d->depth < 16) {
-        d->acc = d->sv_acc[d->depth];
-        d->dp  = d->sv_dp[d->depth];
+        d->acc       = d->sv_acc[d->depth];
+        d->dp        = d->sv_dp[d->depth];
+        d->latch     = d->sv_latch[d->depth];
+        d->cur       = d->sv_cur[d->depth];
+        d->tc        = d->sv_tc[d->depth];
+        d->step      = d->sv_step[d->depth];
+        d->blk       = d->sv_blk[d->depth];
+        d->blk_start = d->sv_blk_start[d->depth];
+        d->blk_end   = d->sv_blk_end[d->depth];
     }
     if (d->depth < 0)
         d->depth = 0;
