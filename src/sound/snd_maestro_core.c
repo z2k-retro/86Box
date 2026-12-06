@@ -487,11 +487,17 @@ apu_next(const mst_chip_t *c, int ch, uint32_t a)
    the real card the DSP supplies the samples through the WaveCache (its
    kernel has interrupt vectors for channels 57/59/61). Since the DSP is
    not emulated, such channels play the rate-converter stand-in below, or
-   silence, instead of stale memory (which came out as a drone). */
+   silence, instead of stale memory (which came out as a drone).
+   The page is not a reliable marker: ESMGR starts 58/59 about half a second
+   before giving them page 85h, with 59 still at page 0 (reg 4 = 0080h), and
+   that half second droned on the left. In every real-card session the
+   driver only ever runs these channels as 16-bit mono (401Fh) DSP players,
+   never as DirectSound voices, so the channel number and mode decide. */
 static int
 dsp_fed(const mst_chip_t *c, int ch, int mode)
 {
-    return ch >= 56 && ch <= 61 && mode == APU_16BIT_LINEAR && (c->apu[ch][4] & 0x8000);
+    (void) c;
+    return ch >= 56 && ch <= 61 && mode == APU_16BIT_LINEAR;
 }
 
 static float
