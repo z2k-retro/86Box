@@ -41,6 +41,11 @@ typedef struct mst_host_t {
     void (*codec_write)(void *priv, int codec, uint8_t reg, uint16_t val);
     /* Optional log sink (may be NULL). */
     void (*log)(void *priv, const char *msg);
+    /* The primary codec's ADC (after its record select and gain), n frames
+       at 48 kHz, full scale +-1.0. Called once per block while the chip
+       routes the ADC to the DSP (ring bus destination 34h bits 14:12 = 5)
+       and the DSP runs. May be NULL (silence). */
+    void (*adc)(void *priv, float *l, float *r, int n);
 } mst_host_t;
 
 typedef struct mst_chip_t mst_chip_t;
@@ -70,6 +75,9 @@ extern void mst_fm_write(mst_chip_t *c, int port, uint8_t val);
    channels while a DOS FM kernel is loaded) is muted */
 extern void mst_set_fm_stub(mst_chip_t *c, int on);
 extern int  mst_dos_fm_loaded(const mst_chip_t *c);
+/* Whether the chip is capturing from the ADC (34h routes it to the DSP and
+   the DSP runs): the host's audio input should be open. */
+extern int  mst_capture_active(const mst_chip_t *c);
 
 /* Called when the timer armed through host->timer_arm runs out. */
 extern void mst_timer_expired(mst_chip_t *c);

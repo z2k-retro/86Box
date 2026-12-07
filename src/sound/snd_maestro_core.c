@@ -199,6 +199,23 @@ struct mst_chip_t {
     uint32_t src_frac;   /* 16.16 position between src_s[0] and src_s[1] */
     float    src_s[2][2];
     float    src_out[2];
+
+    /* Recording. Windows records through the DSP: the driver points the
+       ADC at the DSP over the ring bus (34h bits 15:12 = Dh, stereo to
+       "ASSP input"), the kernel's interrupt 5 (ring-bus input) handler
+       takes one frame per 48 kHz sample from DSP I/O 2000h/2004h and
+       pushes it into the blocks listed at 1050h (the driver lists the
+       capture block's page, 21h, there), and ESMGR's rate converter (the
+       playback one, run the other way with its block at 1080h) filters it
+       down and DMAs it to a 16-bit stereo ring in host memory. */
+    float    adc_l[MST_BLOCK], adc_r[MST_BLOCK];
+    int16_t  adc_cur[2];
+    int      cap_on;
+    double   cap_phase;
+    float    cap_prev[2];
+    int16_t  cap_buf[16];
+    int      cap_n;
+    uint32_t cap_pos;
 };
 
 static void
@@ -596,6 +613,75 @@ src_frame(mst_chip_t *c)
     }
 }
 
+/* High-level stand-in for the converter in the capture direction. Block
+   at 1080h (page 21h), as ESMGR sets it for Sound Recorder (two real-card
+   recordings, linein session):
+   - 1080h = 1 while running; program 0800h loaded, 1020h = 0800h
+   - 1081h/1082h ring start, 1083h/1084h ring end (03BC0000h-03BC3400h at
+     22 kHz, -03BC5600h at 44 kHz), 1085h/1086h the DSP's write position,
+     which ESMGR polls; it advances in 32-byte steps
+   - 1092h = 4130h (DMA word: bit 14, DSP to host)
+   - 1094h/1095h: output/input frames per filter cycle, 000Ch/001Ah
+     (48000 x 12/26 = 22154 Hz) and 0016h/0018h (48000 x 22/24 = 44000 Hz);
+     the same fields hold 001Ah/000Ch for playback (22050 x 26/12)
+   The ring holds 16-bit stereo (the 22 kHz write position moved 5216 bytes
+   per 58.6 ms poll). The real program filters with a 6x52 or 11x48 tap
+   table; this interpolates linearly. */
+static void
+cap_frame(mst_chip_t *c, float l, float r)
+{
+    uint16_t *d   = c->dsp.data;
+    int       run = c->dsp_mode == MST_DSP_HLE && (c->io[IO_ASSP_CTRL_B] & 1) && d[0x1020] == 0x0800 && d[0x1080] == 1
+              && d[0x1094] && d[0x1095] && d[0x1094] < d[0x1095];
+
+    if (!run) {
+        c->cap_on = 0;
+        return;
+    }
+    uint32_t base = ((uint32_t) d[0x1082] << 16) | d[0x1081];
+    uint32_t end  = ((uint32_t) d[0x1084] << 16) | d[0x1083];
+    if (end <= base || end - base > 0x100000 || ((end - base) & 0x1f))
+        return;
+    if (!c->cap_on) {
+        c->cap_on    = 1;
+        c->cap_phase = 0.0;
+        c->cap_n     = 0;
+        c->cap_pos   = base;
+        c->cap_prev[0] = c->cap_prev[1] = 0.0f;
+    }
+    double step = (double) d[0x1094] / (double) d[0x1095];
+    double ph   = c->cap_phase + step;
+    while (ph >= 1.0) {
+        ph -= 1.0;
+        /* the output instant lies ph/step of an input frame before this one */
+        float f  = (float) (1.0 - ph / step);
+        float ol = c->cap_prev[0] + (l - c->cap_prev[0]) * f;
+        float or_ = c->cap_prev[1] + (r - c->cap_prev[1]) * f;
+        c->cap_buf[c->cap_n++] = (int16_t) (ol >= 1.0f ? 32767 : ol <= -1.0f ? -32768 : ol * 32767.0f);
+        c->cap_buf[c->cap_n++] = (int16_t) (or_ >= 1.0f ? 32767 : or_ <= -1.0f ? -32768 : or_ * 32767.0f);
+        if (c->cap_n == 16) {
+            uint8_t b[32];
+            for (int i = 0; i < 16; i++) {
+                b[i * 2]     = (uint8_t) c->cap_buf[i];
+                b[i * 2 + 1] = (uint8_t) ((uint16_t) c->cap_buf[i] >> 8);
+            }
+            if (c->cap_pos < base || c->cap_pos + 32 > end)
+                c->cap_pos = base;
+            if (c->host.mem_write)
+                c->host.mem_write(c->host.priv, c->cap_pos, b, 32);
+            c->cap_pos += 32;
+            if (c->cap_pos >= end)
+                c->cap_pos = base;
+            d[0x1085]  = c->cap_pos & 0xffff;
+            d[0x1086]  = c->cap_pos >> 16;
+            c->cap_n   = 0;
+        }
+    }
+    c->cap_phase   = ph;
+    c->cap_prev[0] = l;
+    c->cap_prev[1] = r;
+}
+
 static float
 apu_sample(mst_chip_t *c, int ch, const float *prev)
 {
@@ -688,11 +774,13 @@ fm_frame(mst_chip_t *c)
 #define DSP_STEPS_PER_FRAME 398
 
 static void
-dsp_frame(mst_chip_t *c)
+dsp_frame(mst_chip_t *c, int adc)
 {
     if (c->dsp_mode != MST_DSP_EMULATED || !(c->io[IO_ASSP_CTRL_B] & 1))
         return;
     fm_frame(c);
+    if (adc)
+        mdsp_irq(&c->dsp, 5);   /* ring-bus input: one frame per interrupt */
     mdsp_run(&c->dsp, DSP_STEPS_PER_FRAME);
 }
 
@@ -702,6 +790,8 @@ dsp_io_in(void *priv, uint16_t port)
     const mst_chip_t *c = priv;
     if ((port & 0xf000) == 0x0000)      /* table 8: FM; 0000h index, 0001h data */
         return (port & 1) ? c->fm_data : c->fm_index;
+    if ((port & 0xf000) == 0x2000)      /* table 8: ring-bus input; 2000h left, 2004h right */
+        return (uint16_t) c->adc_cur[(port & 4) ? 1 : 0];
     return 0;     /* ring bus, ADC, I2S, S/PDIF inputs: nothing connected */
 }
 
@@ -743,12 +833,30 @@ dsp_log(void *priv, const char *msg)
    destination; 1 = DAC (data sheet; Linux writes 0xc090). */
 #define RB_DEST_DAC 1
 
+/* ADC destination (34h bits 14:12): 5 = ASSP input */
+#define RB_DEST_ASSP 5
+
+int
+mst_capture_active(const mst_chip_t *c)
+{
+    uint16_t rbdest = c->io[IO_RB_DEST] | (c->io[IO_RB_DEST + 1] << 8);
+    return ((rbdest >> 12) & 7) == RB_DEST_ASSP && c->dsp_mode != MST_DSP_OFF && (c->io[IO_ASSP_CTRL_B] & 1);
+}
+
 void
 mst_run_block(mst_chip_t *c, float *out)
 {
     uint16_t rbdest    = c->io[IO_RB_DEST] | (c->io[IO_RB_DEST + 1] << 8);
     int      ds_to_dac = ((rbdest >> 4) & 7) == RB_DEST_DAC;
     int      active[MST_NR_APUS], nact = 0;
+    int      adc       = mst_capture_active(c);
+
+    if (adc) {
+        if (c->host.adc)
+            c->host.adc(c->host.priv, c->adc_l, c->adc_r, MST_BLOCK);
+        else
+            memset(c->adc_l, 0, sizeof(c->adc_l)), memset(c->adc_r, 0, sizeof(c->adc_r));
+    }
 
     for (int ch = 0; ch < MST_NR_APUS; ch++)
         if (c->rt[ch].running)
@@ -761,7 +869,14 @@ mst_run_block(mst_chip_t *c, float *out)
 
         memset(bus, 0, sizeof(c->bus[0]));
         src_frame(c);
-        dsp_frame(c);
+        if (adc) {
+            float al = c->adc_l[i], ar = c->adc_r[i];
+            c->adc_cur[0] = (int16_t) (al >= 1.0f ? 32767 : al <= -1.0f ? -32768 : al * 32767.0f);
+            c->adc_cur[1] = (int16_t) (ar >= 1.0f ? 32767 : ar <= -1.0f ? -32768 : ar * 32767.0f);
+            cap_frame(c, al, ar);
+        } else
+            c->cap_on = 0;
+        dsp_frame(c, adc);
         for (int k = 0; k < nact; k++) {
             int   ch = active[k];
             float s  = apu_sample(c, ch, prev);

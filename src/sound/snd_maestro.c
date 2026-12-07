@@ -85,6 +85,13 @@ typedef struct maestro_t {
     FILE *logf;
     FILE *tracef;
 
+    /* the host's audio input (Line In / Mic), as sound.c hands it over */
+#define IN_RING 32768
+    int16_t           in_ring[IN_RING * 2];
+    volatile uint32_t in_wr, in_rd;
+    double            in_frac;
+    int               in_rate, in_primed, in_started, in_idle;
+
     /* legacy DOS audio (config 40h/50h) */
     int      dos_fm;   /* option: legacy FM through 86Box's OPL3 */
     fm_drv_t opl;
@@ -218,6 +225,116 @@ maestro_update(maestro_t *dev)
     }
 }
 
+/* The host's input, as sound.c hands it over. Kept within a quarter
+   second of the ADC. */
+static void
+maestro_in_put_buffer(int16_t *buffer, int len, void *priv)
+{
+    maestro_t *dev      = (maestro_t *) priv;
+    const int  cap_rate = al_capture_get_rate();
+
+    if (!dev->in_started)
+        return;
+    dev->in_rate = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
+    for (int c = 0; c < len; c++) {
+        const uint32_t i = dev->in_wr % IN_RING;
+
+        dev->in_ring[i * 2]     = buffer[c * 2];
+        dev->in_ring[i * 2 + 1] = buffer[c * 2 + 1];
+        dev->in_wr++;
+    }
+    uint32_t keep = (uint32_t) (dev->in_rate / 4);
+    if (keep > IN_RING / 2)
+        keep = IN_RING / 2;
+    if (dev->in_wr - dev->in_rd > keep) {
+        dev->in_rd   = dev->in_wr - keep / 2;
+        dev->in_frac = 0.0;
+    }
+}
+
+/* One frame of the host's input at 48 kHz (linear interpolation; silence
+   until 40 ms is in hand, as the host's input arrives in 20 ms blocks). */
+static void
+maestro_in_frame(maestro_t *dev, float *l, float *r)
+{
+    const uint32_t avail = dev->in_wr - dev->in_rd;
+
+    if (!dev->in_started) {
+        *l = *r = 0.0f;
+        return;
+    }
+    if (!dev->in_primed && dev->in_rate && avail >= (uint32_t) (dev->in_rate / 25))
+        dev->in_primed = 1;
+    if (!dev->in_primed || avail < 2) {
+        dev->in_primed = 0;
+        *l = *r = 0.0f;
+        return;
+    }
+    const uint32_t i0 = dev->in_rd % IN_RING, i1 = (dev->in_rd + 1) % IN_RING;
+    const float    f  = (float) dev->in_frac;
+
+    *l = (dev->in_ring[i0 * 2] + (dev->in_ring[i1 * 2] - dev->in_ring[i0 * 2]) * f) / 32768.0f;
+    *r = (dev->in_ring[i0 * 2 + 1] + (dev->in_ring[i1 * 2 + 1] - dev->in_ring[i0 * 2 + 1]) * f) / 32768.0f;
+    dev->in_frac += (double) dev->in_rate / 48000.0;
+    while (dev->in_frac >= 1.0 && dev->in_wr - dev->in_rd > 1) {
+        dev->in_frac -= 1.0;
+        dev->in_rd++;
+    }
+    if (dev->in_frac >= 1.0)
+        dev->in_frac = 0.0;
+}
+
+/* Open the host's input while the chip records with the record select on
+   Mic (0) or Line In (4), and close it half a second after that stops, so
+   a driver that restarts recording does not reopen the device each time. */
+static void
+maestro_in_update(maestro_t *dev)
+{
+    uint16_t sel  = dev->codec ? ac97_codec_readw(dev->codec, 0x1a) : 0x0101;
+    int      want = mst_capture_active(dev->chip)
+               && (((sel >> 8) & 7) == 0 || ((sel >> 8) & 7) == 4 || (sel & 7) == 0 || (sel & 7) == 4);
+
+    if (want) {
+        dev->in_idle = 0;
+        if (!dev->in_started) {
+            dev->in_wr = dev->in_rd = 0;
+            dev->in_frac            = 0.0;
+            dev->in_primed          = 0;
+            sound_in_start_input();
+            dev->in_started = 1;
+        }
+    } else if (dev->in_started && ++dev->in_idle >= 48000 / MST_BLOCK / 2) {
+        sound_in_stop_input();
+        dev->in_started = 0;
+    }
+}
+
+/* The codec's ADC for one block: record select (1Ah) per channel, record
+   gain (1Ch: 1.5 dB steps from 0 dB, bit 15 mutes). The host's input is
+   Line In (source 4) and, mono with the 20 dB boost of 0Eh bit 6, the
+   microphone (source 0). Other sources (CD, video, aux, the mixes, phone)
+   record silence. The driver records Line In with 1Ah = 0404h and
+   1Ch = 0404h (+6 dB). */
+static void
+host_codec_adc(void *priv, float *l, float *r, int n)
+{
+    maestro_t *dev = (maestro_t *) priv;
+    uint16_t   sel = dev->codec ? ac97_codec_readw(dev->codec, 0x1a) : 0;
+    uint16_t   rg  = dev->codec ? ac97_codec_readw(dev->codec, 0x1c) : 0x8000;
+    int        sl  = (sel >> 8) & 7, sr = sel & 7;
+    float      rgl = (rg & 0x8000) ? 0.0f : powf(10.0f, ((rg >> 8) & 15) * 1.5f / 20.0f);
+    float      rgr = (rg & 0x8000) ? 0.0f : powf(10.0f, (rg & 15) * 1.5f / 20.0f);
+    float      mb  = (dev->codec && (ac97_codec_readw(dev->codec, 0x0e) & 0x0040)) ? 10.0f : 1.0f;
+
+    for (int i = 0; i < n; i++) {
+        float hl, hr;
+        maestro_in_frame(dev, &hl, &hr);
+        float mic = (hl + hr) * 0.5f * mb;
+        l[i] = (sl == 0 ? mic : sl == 4 ? hl : 0.0f) * rgl;
+        r[i] = (sr == 0 ? mic : sr == 4 ? hr : 0.0f) * rgr;
+    }
+}
+
 static void
 maestro_block(void *priv)
 {
@@ -227,6 +344,7 @@ maestro_block(void *priv)
     timer_advance_u64(&dev->block_timer, dev->block_latch);
 
     maestro_update(dev);
+    maestro_in_update(dev);
     mst_run_block(dev->chip, dev->out);
     dev->frames += MST_BLOCK;
 
@@ -578,7 +696,7 @@ static void *
 maestro_init(const device_t *info)
 {
     maestro_t *dev = calloc(1, sizeof(maestro_t));
-    mst_host_t host;
+    mst_host_t host = { 0 };
 
     dev->model    = info->local;
     dev->rear_mix = device_get_config_int("rear_mix");
@@ -607,6 +725,7 @@ maestro_init(const device_t *info)
     host.codec_read  = host_codec_read;
     host.codec_write = host_codec_write;
     host.log         = host_log;
+    host.adc         = host_codec_adc;
 
     timer_add(&dev->bob_timer, maestro_bob_timer, dev, 0);
 
@@ -627,6 +746,7 @@ maestro_init(const device_t *info)
     device_add((dev->model == MST_MODEL_MX400) ? &stac9721_device : &ak4540_device);
 
     sound_add_handler(maestro_get_buffer, dev);
+    sound_in_add_handler(maestro_in_put_buffer, dev);
     sound_set_cd_audio_filter(maestro_filter_cd_audio, dev);
 
     /* legacy DOS audio: off until config 40h enables it (as MX400.COM and
@@ -653,6 +773,9 @@ maestro_close(void *priv)
 {
     maestro_t *dev = (maestro_t *) priv;
 
+    sound_in_remove_handler(maestro_in_put_buffer, dev);
+    if (dev->in_started)
+        sound_in_stop_input();
     mst_destroy(dev->chip);
     if (dev->mpu)
         free(dev->mpu);
