@@ -49,6 +49,7 @@
 #include <86box/snd_ac97.h>
 #include <86box/snd_opl.h>
 #include <86box/snd_mpu401.h>
+#include <86box/snd_sb.h>
 #include <86box/plat_unused.h>
 #include <86box/plat.h>
 #include <86box/path.h>
@@ -98,6 +99,9 @@ typedef struct maestro_t {
     int      fm_io;    /* 388h-38Bh claimed */
     mpu_t   *mpu;
     uint16_t mpu_io;   /* MPU-401 base in use, 0 = off */
+    sb_t    *sb;       /* Sound Blaster Pro (DSP + CT1345 mixer), NULL if the option is off */
+    uint16_t sb_io;    /* its base in use, 0 = off */
+    int      sb_irq, sb_dma;
 
     float   out[MST_BLOCK * 4];
     int16_t ring[MST_BLOCK * 8 * 2];
@@ -526,12 +530,45 @@ maestro_get_music(int32_t *buffer, uint16_t len, void *priv)
 /* Config 40h (legacy audio control): bit 15 legacy audio disable, bit 3
    MPU-401 I/O, bit 1 FM, bit 0 Sound Blaster. Config 50h bits 4:3 pick the
    MPU-401 base (00 330h, 01 300h, 10 320h, 11 340h; measured: MX400.COM's
-   9A84015Ch answers at 340h, 9A840144h at 330h). The Sound Blaster block
-   did not answer on the real card in any setting tried, so it is left out. */
+   9A84015Ch answers at 340h, 9A840144h at 330h). Bit 0 enables the Sound
+   Blaster Pro at 220h, or 240h with 50h bit 2; 40h bits 10:8 pick its IRQ
+   (5, 7, 9, 10) and bits 7:6 its DMA channel (0, 1, 3).
+
+   The chip's Sound Blaster Pro is hardware (data sheet: "full DOS game
+   compatibility through three hardware implementations: PC/PCI, DDMA and
+   TDMA", the ways a PCI card can emulate ISA DMA; MX400.COM only sets the
+   card up and keeps nothing resident but a re-initialisation hook). Its
+   ports never reached the card on the X79 test machine, which most likely
+   does not deliver 220h-24Fh to the PCI slot, so it could not be measured:
+   86Box's Sound Blaster Pro (DSP 3.02 assumed, CT1345 mixer) stands in,
+   with plain ISA DMA and IRQ in place of the chipset mechanisms. */
+static void
+maestro_sb_io(maestro_t *dev, uint16_t base, int on)
+{
+    sb_dsp_setaddr(&dev->sb->dsp, on ? base : 0);
+    /* the FM registers at the SB base too (2x0h-2x3h, 2x8h-2x9h), as on a
+       Sound Blaster Pro 2; the same OPL3 as 388h */
+    if (on) {
+        io_sethandler(base + 4, 2, sb_ct1345_mixer_read, NULL, NULL, sb_ct1345_mixer_write, NULL, NULL, dev->sb);
+        if (dev->dos_fm) {
+            io_sethandler(base, 4, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+            io_sethandler(base + 8, 2, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+        }
+    } else {
+        io_removehandler(base + 4, 2, sb_ct1345_mixer_read, NULL, NULL, sb_ct1345_mixer_write, NULL, NULL, dev->sb);
+        if (dev->dos_fm) {
+            io_removehandler(base, 4, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+            io_removehandler(base + 8, 2, maestro_fm_read, NULL, NULL, maestro_fm_write, NULL, NULL, dev);
+        }
+    }
+}
+
 static void
 maestro_legacy_update(maestro_t *dev)
 {
     static const uint16_t mpu_base[4] = { 0x330, 0x300, 0x320, 0x340 };
+    static const int      sb_irqs[8]  = { 5, 7, 9, 10, 5, 5, 5, 5 };
+    static const int      sb_dmas[4]  = { 0, 1, 1, 3 };
     uint16_t lac = dev->pci_regs[0x40] | (dev->pci_regs[0x41] << 8);
     int      on  = !(lac & 0x8000);
     int      fm  = on && (lac & 0x0002);
@@ -548,9 +585,30 @@ maestro_legacy_update(maestro_t *dev)
         mpu401_change_addr(dev->mpu, mpu);
         dev->mpu_io = mpu;
     }
+    if (dev->sb) {
+        uint16_t sbb = (on && (lac & 0x0001)) ? ((dev->pci_regs[0x50] & 0x04) ? 0x240 : 0x220) : 0;
+        int      irq = sb_irqs[(lac >> 8) & 7];
+        int      dma = sb_dmas[(lac >> 6) & 3];
+
+        if (sbb != dev->sb_io) {
+            if (dev->sb_io)
+                maestro_sb_io(dev, dev->sb_io, 0);
+            if (sbb)
+                maestro_sb_io(dev, sbb, 1);
+            dev->sb_io = sbb;
+        }
+        if (irq != dev->sb_irq) {
+            sb_dsp_setirq(&dev->sb->dsp, irq);
+            dev->sb_irq = irq;
+        }
+        if (dma != dev->sb_dma) {
+            sb_dsp_setdma8(&dev->sb->dsp, dma);
+            dev->sb_dma = dma;
+        }
+    }
     if (dev->logf) {
-        fprintf(dev->logf, "Maestro: legacy 40h=%04X 50h=%02X: FM %s, MPU-401 %03X\n",
-                lac, dev->pci_regs[0x50], fm ? "on" : "off", mpu);
+        fprintf(dev->logf, "Maestro: legacy 40h=%04X 50h=%02X: FM %s, MPU-401 %03X, Sound Blaster %03X IRQ %d DMA %d\n",
+                lac, dev->pci_regs[0x50], fm ? "on" : "off", mpu, dev->sb_io, dev->sb_irq, dev->sb_dma);
         fflush(dev->logf);
     }
 }
@@ -676,6 +734,8 @@ maestro_speed_changed(void *priv)
     maestro_t *dev = (maestro_t *) priv;
 
     dev->block_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 * MST_BLOCK / (double) MST_RATE));
+    if (dev->sb)
+        sb_speed_changed(dev->sb);
 }
 
 static void
@@ -757,6 +817,16 @@ maestro_init(const device_t *info)
         fm_driver_get(FM_YMF262, &dev->opl);
         music_add_handler(maestro_get_music, dev);
     }
+    if (device_get_config_int("sbpro")) {
+        dev->sb                = calloc(1, sizeof(sb_t));
+        dev->sb->opl_enabled   = 0;     /* FM is the card's own (above) */
+        dev->sb->mixer_enabled = 1;
+        sb_dsp_set_real_opl(&dev->sb->dsp, 1);
+        sb_dsp_init(&dev->sb->dsp, SBPRO_DSP_302, SB_SUBTYPE_DEFAULT, dev->sb);
+        sb_ct1345_mixer_reset(dev->sb);
+        sound_add_handler(sb_get_buffer_sbpro, dev->sb);
+        dev->sb_irq = dev->sb_dma = -1;
+    }
     dev->mpu = calloc(1, sizeof(mpu_t));
     mpu401_init(dev->mpu, 0, 0, M_UART, device_get_config_int("receive_input"));
     maestro_legacy_update(dev);
@@ -779,6 +849,10 @@ maestro_close(void *priv)
     mst_destroy(dev->chip);
     if (dev->mpu)
         free(dev->mpu);
+    if (dev->sb) {
+        sb_dsp_close(&dev->sb->dsp);
+        free(dev->sb);
+    }
     if (dev->logf)
         fclose(dev->logf);
     if (dev->tracef)
@@ -807,6 +881,17 @@ static const device_config_t maestro_config[] = {
     {
         .name           = "dos_fm",
         .description    = "DOS FM synthesis (OPL3 stand-in for the DSP's FM program)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "sbpro",
+        .description    = "Sound Blaster Pro (DOS)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 1,
