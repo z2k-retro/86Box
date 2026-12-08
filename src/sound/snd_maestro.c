@@ -50,6 +50,7 @@
 #include <86box/snd_opl.h>
 #include <86box/snd_mpu401.h>
 #include <86box/snd_sb.h>
+#include <86box/pic.h>
 #include <86box/plat_unused.h>
 #include <86box/plat.h>
 #include <86box/path.h>
