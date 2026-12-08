@@ -343,15 +343,19 @@ wc_map(const mst_chip_t *c, uint32_t wa)
     } else {
         int      m   = 14 + ((c->wc_control >> 5) & 3);
         uint32_t top = (wa >> (m + 1)) & 0xf;
-        uint32_t bar, off;
-        if (top < 8) {
+        uint32_t bar;
+        /* The whole wave address is added to the base, not just the bits
+           below the top channel bits: ES197X programs base n as the
+           physical address of its piece of the table minus n x 256 KB
+           (n < 8) or minus (n - 4) x 512 KB (n >= 8), which only lands on
+           its piece that way. With the bits masked off, every piece but
+           the first read samples from the wrong place (garbled DOS MIDI,
+           Dec 2026). */
+        if (top < 8)
             bar = c->wc[WC_WTBAR(top)];
-            off = wa & ((1u << (m + 1)) - 1);
-        } else {
+        else
             bar = c->wc[WC_WTBAR(8 + ((top >> 1) & 3))];
-            off = wa & ((1u << (m + 2)) - 1);
-        }
-        return (((uint32_t) bar << 12) + (off << 1)) & 0x0fffffff;
+        return (((uint32_t) bar << 12) + ((wa & 0x3fffff) << 1)) & 0x0fffffff;
     }
 }
 
@@ -941,13 +945,17 @@ idr_write(mst_chip_t *c, int idx, uint16_t val)
 {
     idx &= NR_IDRS - 1;
     if (idx == IDR_APU_DATA) {
-        /* each data write steps the pointer down one register: the DOS
-           MIDI path and ESMGR set up a channel by pointing at register 13
-           and writing 14 (or 13) words in a row, ending with register 0
-           (traces Dec 2026: the values land as register 13..0) */
+        /* while IDR 2 is non-zero, each data write steps the pointer down
+           one register: ESMGR sets IDR 2 = 001Fh (its channel 58/59/62/63
+           set-up) or FFFFh (DOS-box MIDI notes), points at register 13 and
+           writes 13 or 14 words, ending with register 0 (real-card traces,
+           Dec 2026). With IDR 2 = 0 the pointer stays put: ES197X's
+           write-and-verify loop and its double register-0 writes rely on
+           that. */
         int p = c->idr[IDR_CRAM_PTR];
         apu_write(c, (p >> 4) & 0x3f, p & 0xf, val);
-        c->idr[IDR_CRAM_PTR] = (uint16_t) ((p & ~0x3ff) | ((p - 1) & 0x3ff));
+        if (c->idr[2])
+            c->idr[IDR_CRAM_PTR] = (uint16_t) ((p & ~0x3ff) | ((p - 1) & 0x3ff));
         return;
     }
     c->idr[idx] = val;
