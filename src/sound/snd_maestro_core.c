@@ -1403,6 +1403,8 @@ mst_create(const mst_host_t *host)
     mst_chip_t *c = calloc(1, sizeof(mst_chip_t));
 
     c->host = *host;
+    c->dsp.pshift         = 1;   /* GUESS: power-on product shift; with it ESMGR's rate converter has the
+                                     unity gain round 6 measured (round 12 found 0 after other probes) */
     c->dsp.host.priv      = c;
     c->dsp.host.io_in     = dsp_io_in;
     c->dsp.host.io_out    = dsp_io_out;

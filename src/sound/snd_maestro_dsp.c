@@ -50,7 +50,7 @@ two_word(uint16_t w)
 {
     uint8_t h = w >> 8, l = w & 0xff;
     switch (h) {
-        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0xBF: case 0x5C: case 0x5D: case 0x5E:
+        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0xBF: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
             return 1;
         /* round 11: one-word predicates and ops among the E/F groups */
         case 0xE5: case 0xF5: case 0xF6: case 0xF7: case 0xFC: case 0xFD: case 0xFE:
@@ -475,9 +475,13 @@ step(mdsp_t *d)
         case 0x09: case 0x89:
             npc = pop(d);
             break;
-        case 0x5f:                              /* round 11: a return whatever the low byte; the bit-test flag read 0 after it */
-            npc = pop(d);
-            d->tc = 0;
+        case 0x5f:
+            /* 5F rr imm (two words; round 12: 5F00 AE4C swallowed AE4C, and
+               round 11's "return" was EF00 after the swallowed word): bit-test
+               flag <- ([rr] == imm). The DOS FM program uses it on counters:
+               5F11 003F, then reset [11h] or count it up. GUESS: equality
+               (the probes only saw it clear). */
+            d->tc = rd(d, ea(d, l)) == w2;
             break;
         case 0xa2:                              /* returned with low byte 00h/80h (round 4) */
             if (l == 0x00 || l == 0x80)
@@ -527,30 +531,43 @@ step(mdsp_t *d)
         /* product to accumulator (rounds 2, 4, 5): 70/72 acc += P, 71 acc = P,
            74 acc -= P; 72 also moves its operand up one word */
         case 0x70: (void) ea(d, l); d->acc += d->p; break;
-        case 0x71: (void) ea(d, l); d->acc = d->p; break;
+        case 0x71: d->acc = d->p; d->t = (int16_t) rd(d, ea(d, l)); break;   /* round 12: T <- [mm] too (7180 then BE80 E9C8: P = 1110h x E9C8h) */
         case 0x72: a = ea(d, l); d->acc += d->p; wr(d, a + 1, rd(d, a)); break;
-        case 0x77: case 0xab: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
-        case 0xaa:
-            /* AA mm: multiply-accumulate over step + 1 taps (0B rr sets the
-               step; round 6: 0B16 then AAA0 moved the pointer by 1 + [1016h]).
-               Data through the latched pointer, which steps (and wraps in
-               its ring) per tap; coefficients from program memory at
-               register 1Fh. Worked out from ESMGR's rate converter: 60-word
-               history rings, r1F stepping 60 words through a 13 x 60
-               coefficient table (Q1.14, each phase sums to 4000h), output
-               taken as the high word. GUESS: the scaling (product << 2) and
-               tap order; BE04/BE1E/BE10 after it are not modelled. */
+        case 0x77: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
+        case 0xaa: case 0xab:
+            /* AA/AB mm (round 12, from a clean state): per tap, acc += P, then
+               P <- coefficient x [pointer] << shift (shift from 0F rr). The
+               coefficient is program memory at r1F + tap, the tap counting
+               through a BEC5 repeat as well as the 0B step count (a fresh AA
+               starts again at r1F). The first tap of a repeat loads acc from
+               P instead of adding. The pointer steps per tap by the mode's
+               bits 6-4 (0 none, 1 down, 2 up), wrapping in its ring.
+               Measured: [1024h] = 5550h x 4000h = 15540000h in P; two AA80
+               in a row: acc += 15540000h, P the same again; BEC5 0003 AA80
+               over 4000h/2000h/1000h/0800h: P = 02AA8000h, acc = 25530000h.
+               ESMGR's rate converter then does BE04 (acc += P), BE1E, BE10
+               (acc << 1). AB does the same and also moves the sample up one word (a delay-line shift). */
             if (l & 0x80) {
-                int     n  = d->step + 1, k;
-                int     pn = d->cur;
-                int64_t s  = 0;
-                uint16_t cp = d->reg[0x1f];
+                int      n    = d->step + 1, k;
+                int      pn   = d->cur;
+                int      dir  = (l >> 4) & 7;
+                int      in_r = d->rpt && pc == d->rpt_pc;
+                uint16_t cp   = d->reg[0x1f] + (in_r ? d->rpt_k * n : 0);
                 for (k = 0; k < n; k++) {
-                    s += (int64_t) (int16_t) rd(d, d->ptr[pn]) * (int16_t) d->prog[(cp + k) & (MDSP_PROG_WORDS - 1)];
-                    d->ptr[pn]++;
+                    if (in_r && d->rpt_k == 0 && k == 0)
+                        d->acc = d->p;
+                    else
+                        d->acc += d->p;
+                    uint16_t x = rd(d, d->ptr[pn]);
+                    d->p = (int32_t) ((int64_t) (int16_t) x * (int16_t) d->prog[(cp + k) & (MDSP_PROG_WORDS - 1)] << d->pshift);
+                    if (h == 0xab)              /* AB also shifts the delay line: [p + 1] <- [p] (AB80: 1025h <- 5550h) */
+                        wr(d, d->ptr[pn] + 1, x);
+                    if (dir == 2)
+                        d->ptr[pn]++;
+                    else if (dir == 1)
+                        d->ptr[pn]--;
                     ring_wrap(d, pn);
                 }
-                d->acc += (int32_t) (s << 2);
                 d->step = 0;
                 mode_step(d, (uint8_t) (l & 0x8f));   /* select, no further step */
             } else
@@ -607,6 +624,9 @@ step(mdsp_t *d)
                 d->pend = w2, d->pend_n = 2;
             } else
                 unknown(d, w);
+            break;
+        case 0x0f:                              /* round 12: product shift for AA/AB <- [rr] & 3 (0F04 with [1004h] = 4336h: x4) */
+            d->pshift = rd(d, ea(d, l)) & 3;
             break;
         case 0xad:
             /* AD mm: move [pointer] to data address r1F, r1F + 1. GUESS from
@@ -703,6 +723,7 @@ step(mdsp_t *d)
         case 0xbb:                              /* GUESS: repeat next instruction l + 1 times (BB0F before A9A0) */
             d->rpt    = l + 1;
             d->rpt_pc = npc;
+            d->rpt_k  = 0;
             break;
         case 0xa9:
             if (l & 0x80) {                     /* A9 mm aaaa: [aaaa++] <- [@mm] (with BB, a block copy) */
@@ -721,6 +742,7 @@ step(mdsp_t *d)
             if (l == 0xc5) {                    /* repeat next instruction w2 + 1 times */
                 d->rpt    = w2 + 1;
                 d->rpt_pc = npc;
+                d->rpt_k  = 0;
             } else if (l == 0xc6) {             /* GUESS: block loop to w2, count in reg 09h */
                 d->blk       = d->reg[0x09] + 1;
                 d->blk_start = npc;
@@ -731,7 +753,18 @@ step(mdsp_t *d)
                 d->acc = -d->acc;
             } else if (l == 0x03) {
                 d->acc = d->p;                  /* round 11: 5480 BE03 gave acc = P (round 6 had P = 0) */
-            } else if (l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f || l == 0x59) {
+            } else if (l == 0x04) {
+                d->acc += d->p;                 /* round 12: 7311 5414 BE04: acc = 15 */
+            } else if (l == 0x10) {
+                d->acc <<= 1;                   /* round 12: AA80 BE04 BE1E BE10 doubled acc */
+            } else if (l == 0x1e) {
+                ;                               /* no visible effect in round 12 */
+            } else if (l == 0x59) {
+                d->acc = 0;                     /* round 12: clears acc and P */
+                d->p   = 0;
+            } else if (l == 0x80) {
+                d->p = d->t * (int16_t) w2;     /* round 12: BE80 nnnn: P <- T x imm */
+            } else if (l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f) {
                 d->acc = 0;                     /* GUESS for 59/1C-1F: they cleared acc in round 6 */
             } else if (l == 0x09 || l == 0x0c || l == 0x14 || l == 0x16) {
                 d->acc <<= 1;
@@ -807,6 +840,7 @@ step(mdsp_t *d)
 
     /* repeat (BEC5) and block loop (BEC6) */
     if (d->rpt && pc == d->rpt_pc) {
+        d->rpt_k++;
         if (--d->rpt > 0)
             npc = pc;
     } else if (d->blk && pc == d->blk_end && npc == (uint16_t) (pc + len)) {
