@@ -864,16 +864,16 @@ static const device_config_t maestro_config[] = {
     // clang-format off
     {
         .name           = "dsp_ack",
-        .description    = "DSP (rate converter for system sounds, DOS FM)",
+        .description    = "DSP (system sounds and recording)",
         .type           = CONFIG_SELECTION,
         .default_string = NULL,
-        .default_int    = 1,
+        .default_int    = 2,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "Off",                            .value = 0 },
-            { .description = "High-level stand-in",            .value = 1 },
-            { .description = "Emulated DSP (experimental)",    .value = 2 },
+            { .description = "Off",                                  .value = 0 },
+            { .description = "High-level stand-in (fallback)",       .value = 1 },
+            { .description = "Emulated (runs the driver's programs)", .value = 2 },
             { .description = ""                                           }
         },
         .bios           = { { 0 } }
