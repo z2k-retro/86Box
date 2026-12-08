@@ -136,6 +136,29 @@ host_mem_write(void *priv, uint32_t addr, const uint8_t *buf, uint32_t len)
         dma_bm_write(addr, buf, len, 4);
 }
 
+/* Sound Blaster interrupt. On the chip it is status bit 0 of 1Ah and goes
+   out on INTA# when 18h bit 0 is set. Under Windows, ESMGR's INTA# handler
+   (ESMGR.VXD 19414h) reads 1Ah and 18h, clears 18h bit 0 and hands the
+   Sound Blaster event to its DOS-box virtualisation, which raises the
+   IRQ in the DOS box. In plain DOS, MX400.COM also sets 18h bit 0 and
+   AECU.SYS steers the chipset so the game sees its ISA IRQ; 86Box's
+   chipsets don't do that, so the ISA IRQ is raised directly while no
+   Windows driver is present (18h has none of the DirectSound / ASSP /
+   hardware volume enables 04h, 10h, 40h that the Windows driver sets). */
+static void
+maestro_sb_irq(void *priv, int set)
+{
+    maestro_t *dev  = (maestro_t *) priv;
+    sb_dsp_t  *dsp  = &dev->sb->dsp;
+    int        win  = !!(mst_io_read(dev->chip, 0x18, 2) & 0x54);
+
+    if (set && !win)
+        picint(1 << dsp->sb_irqnum);
+    else
+        picintc(1 << dsp->sb_irqnum);
+    mst_ext_irq(dev->chip, 0x01, set);
+}
+
 static void
 host_set_irq(void *priv, int level)
 {
@@ -823,6 +846,7 @@ maestro_init(const device_t *info)
         dev->sb->mixer_enabled = 1;
         sb_dsp_set_real_opl(&dev->sb->dsp, 1);
         sb_dsp_init(&dev->sb->dsp, SBPRO_DSP_302, SB_SUBTYPE_DEFAULT, dev->sb);
+        sb_dsp_irq_attach(&dev->sb->dsp, maestro_sb_irq, dev);
         sb_ct1345_mixer_reset(dev->sb);
         sound_add_handler(sb_get_buffer_sbpro, dev->sb);
         dev->sb_irq = dev->sb_dma = -1;
