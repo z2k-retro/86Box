@@ -138,6 +138,7 @@
 typedef struct apu_rt_t {
     uint32_t frac;       /* position fraction, 16 bits */
     int      running;
+    float    atfp_acc;   /* samples towards the next amplitude ramp step */
     float    dly[8];     /* bus readers: fixed pipeline latency */
     int      dly_pos;
     uint32_t line_addr;  /* guest address of the cached line */
@@ -313,6 +314,66 @@ apu_stop_all(mst_chip_t *c)
     c->bus_cur = 0;
 }
 
+/* ATFP ramp (amplitude / tremolo / filter / pan; Linux es1968 names):
+   register 0 bits 9-8 pick the parameter, bits 11-10 are the state
+   (0 off, 1 wait, 2 done, 3 in process). Measured on the real card in the
+   DOS-box MIDI traces (Dec 2026), amplitude only (the only type used):
+   writing state 1 starts a ramp of "amplitude now" (register 9 bits 15-8)
+   towards the target (bits 7-0). Equal values: the state reads 0 at once.
+   Otherwise it reads 3 while the amplitude moves one step at a time, then
+   2. One step every 4 x 2^(r/16) samples, r = register 8 bits 15-8 (fits
+   21 rates from 10h to 87h within 5%: 5,800 steps/s at 10h, 727 at 40h,
+   35 at 87h). The driver releases notes this way and polls the amplitude
+   and state to free voices. */
+#define ATFP_OFF  0
+#define ATFP_WAIT 1
+#define ATFP_DONE 2
+#define ATFP_BUSY 3
+
+static void
+atfp_set_state(mst_chip_t *c, int ch, int st)
+{
+    c->apu[ch][0] = (uint16_t) ((c->apu[ch][0] & ~0x0c00) | (st << 10));
+}
+
+static void
+atfp_start(mst_chip_t *c, int ch)
+{
+    c->rt[ch].atfp_acc = 0.0f;
+}
+
+/* The wait state is resolved at the next sample frame, not at the write:
+   ES197X reads every APU write back and retries until it matches, and the
+   real chip still shows state 1 that soon (its install-time 046Fh pulse on
+   APU 0 reads back 006Fh only some microseconds later). */
+static void
+atfp_frame(mst_chip_t *c, int ch)
+{
+    int st = (c->apu[ch][0] >> 10) & 3;
+    if (st == ATFP_WAIT) {
+        int type = (c->apu[ch][0] >> 8) & 3;
+        int now  = c->apu[ch][9] >> 8, tgt = c->apu[ch][9] & 0xff;
+        atfp_set_state(c, ch, (type != 0 || now == tgt) ? ATFP_OFF : ATFP_BUSY);
+        return;
+    }
+    if (st != ATFP_BUSY)
+        return;
+    float period = 4.0f * exp2f((float) (c->apu[ch][8] >> 8) / 16.0f);
+    c->rt[ch].atfp_acc += 1.0f;
+    while (c->rt[ch].atfp_acc >= period) {
+        int now = c->apu[ch][9] >> 8, tgt = c->apu[ch][9] & 0xff;
+        c->rt[ch].atfp_acc -= period;
+        if (now == tgt)
+            break;
+        now += (tgt > now) ? 1 : -1;
+        c->apu[ch][9] = (uint16_t) ((now << 8) | tgt);
+        if (now == tgt)
+            break;
+    }
+    if ((c->apu[ch][9] >> 8) == (c->apu[ch][9] & 0xff))
+        atfp_set_state(c, ch, ATFP_DONE);
+}
+
 static void
 apu_write(mst_chip_t *c, int ch, int reg, uint16_t val)
 {
@@ -326,6 +387,8 @@ apu_write(mst_chip_t *c, int ch, int reg, uint16_t val)
             c->rt[ch].line_valid = 0;
             c->rt[ch].running    = (nm != APU_OFF);
         }
+        if (((val >> 10) & 3) == ATFP_WAIT)
+            atfp_start(c, ch);
     } else if (reg == 4 || reg == 5)
         c->rt[ch].line_valid = 0;
 }
@@ -738,8 +801,19 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
     }
 
     rt->frac += step;
-    for (uint32_t k = rt->frac >> 16; k; k--)
+    for (uint32_t k = rt->frac >> 16; k; k--) {
+        /* A one-shot (loop length 0) stops at its end: register 0 reads
+           0000h afterwards (real card, DOS-box MIDI: a 441Fh note of 1,142
+           words at step 0.6 read 0000h after 41 ms). */
+        if (c->apu[ch][7] == 0 && ((a + 1) & 0xffff) == c->apu[ch][6]) {
+            apu_set_addr(c, ch, a);
+            c->apu[ch][0] = 0;
+            rt->running   = 0;
+            rt->frac      = 0;
+            return s0 + (s1 - s0) * f;
+        }
         a = apu_next(c, ch, a);
+    }
     rt->frac &= 0xffff;
     apu_set_addr(c, ch, a);
 
@@ -889,6 +963,7 @@ mst_run_block(mst_chip_t *c, float *out)
         dsp_frame(c, adc);
         for (int k = 0; k < nact; k++) {
             int   ch = active[k];
+            atfp_frame(c, ch);
             float s  = apu_sample(c, ch, prev);
             if (s == 0.0f)
                 continue;
