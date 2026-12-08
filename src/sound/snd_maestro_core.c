@@ -353,7 +353,14 @@ atfp_frame(mst_chip_t *c, int ch)
     if (st == ATFP_WAIT) {
         int type = (c->apu[ch][0] >> 8) & 3;
         int now  = c->apu[ch][9] >> 8, tgt = c->apu[ch][9] & 0xff;
-        atfp_set_state(c, ch, (type != 0 || now == tgt) ? ATFP_OFF : ATFP_BUSY);
+        /* Types 1-3 do not ramp the amplitude: the dos340 trace shows type 3
+           (47xxh) read back as done (4Bxxh) at once with register 9
+           unchanged, and ESMGR's DOS MIDI waits for that before it starts
+           the release (Doom II left notes hanging when it read 43xxh). */
+        if (type != 0)
+            atfp_set_state(c, ch, ATFP_DONE);
+        else
+            atfp_set_state(c, ch, now == tgt ? ATFP_OFF : ATFP_BUSY);
         return;
     }
     if (st != ATFP_BUSY)
