@@ -526,12 +526,18 @@ apu_next(const mst_chip_t *c, int ch, uint32_t a)
    never as DirectSound voices, so the channel number and mode decide. */
 static float fm_sample(mst_chip_t *c, int ch);
 
-/* A DOS FM kernel (MX400.COM's, or the one ESMGR loads for a DOS box) has a
-   jump in interrupt vector 1 (FM); the Windows kernel returns there. */
+/* A DOS FM kernel (MX400.COM's, or the one ESMGR loads for a DOS box) has
+   a real handler behind interrupt vector 1 (FM): a jump whose target starts
+   by reading the FM register index (AF06 0000 = IN [06h], I/O 0000h). The
+   Windows kernel's vector 1 is also a jump, to a bare return (02E3h: BE3Ah),
+   so the jump alone is not enough. */
 static int
 dos_fm_loaded(const mst_chip_t *c)
 {
-    return c->dsp.prog[2] == 0x7980;
+    uint16_t t = c->dsp.prog[3];
+
+    return c->dsp.prog[2] == 0x7980 && t < MDSP_PROG_WORDS - 1
+        && (c->dsp.prog[t] & 0xff00) == 0xaf00 && c->dsp.prog[t + 1] == 0x0000;
 }
 
 static int
