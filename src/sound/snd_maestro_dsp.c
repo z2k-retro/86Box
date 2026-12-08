@@ -611,10 +611,17 @@ step(mdsp_t *d)
             } else
                 unknown(d, w);
             break;
-        case 0x7f:                              /* 7F mm aaaa: delayed jump (taken with p7 = 0 and 3); GUESS: a loop form */
+        case 0x7f:
+            /* 7F mm aaaa: the delayed form of 7B, a counted loop: branch if
+               the current pointer is non-zero, then step/select per mm.
+               Round 11 only saw it taken (the current pointer was 1020h);
+               SpkVirt_CRL and Pos3D close their voice and tap loops with it
+               (lea @p6, 7F9B 0977). */
             if (l & 0x80) {
+                uint16_t old = d->ptr[d->cur];
                 mode_step(d, l);
-                d->pend = w2, d->pend_n = 2;
+                if (old != 0)
+                    d->pend = w2, d->pend_n = 2;
             } else
                 unknown(d, w);
             break;
