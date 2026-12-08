@@ -138,8 +138,11 @@ mdsp_host_write(mdsp_t *d, int space, uint16_t addr, uint16_t val)
    (bits 6-4) in ring B. The kernel's DMA handler sets 08h (pointer 0 in the
    input ring); the rate converter CBh (pointers 3 and 4 in its left and
    right history rings) and 0Bh (pointer 3 in its output ring). */
+/* Round 14: only a pointer that was inside its ring wraps. SpkVirt points
+   pointer 5 at IIR coefficients (2026h) below its ring (r1E still 0Dh from
+   the FIR) and the card reads them there. */
 static void
-ring_wrap(mdsp_t *d, int n)
+ring_wrap(mdsp_t *d, int n, uint16_t old)
 {
     uint16_t cfg = d->reg[0x1e];
     for (int r = 0; r < 2; r++) {
@@ -147,7 +150,7 @@ ring_wrap(mdsp_t *d, int n)
         if (!(sel & 8) || (sel & 7) != n)
             continue;
         uint16_t lo = d->reg[0x1a + r * 2], hi = d->reg[0x1b + r * 2];
-        if (hi < lo)
+        if (hi < lo || old < lo || old > hi)
             continue;
         uint16_t size = hi - lo + 1;
         int32_t  p    = d->ptr[n];
@@ -162,7 +165,8 @@ ring_wrap(mdsp_t *d, int n)
 static void
 mode_step(mdsp_t *d, uint8_t m)
 {
-    int mod = (m >> 4) & 7;
+    int      mod = (m >> 4) & 7;
+    uint16_t old = d->ptr[d->cur];
     /* round 6: 0B rr adds [rr] to the step, so 0B16 then AAA0 moved
        pointer 4 by 1 + [1016h] */
     if (mod == 1)
@@ -175,7 +179,7 @@ mode_step(mdsp_t *d, uint8_t m)
     else if (mod == 5)                  /* GUESS: -= register 18h */
         d->ptr[d->cur] -= d->reg[0x18];
     if (mod == 1 || mod == 2 || mod == 5 || mod == 6)
-        ring_wrap(d, d->cur);
+        ring_wrap(d, d->cur, old);
     if (m & 8)
         d->cur = m & 7;
     d->latch = d->ptr[d->cur];       /* modes 4 and 7: no visible step (round 4; 5/6 were 0 there) */
@@ -404,8 +408,17 @@ step(mdsp_t *d)
     uint16_t pc  = d->pc;
     uint16_t w   = d->prog[pc & (MDSP_PROG_WORDS - 1)];
     uint16_t w2  = d->prog[(pc + 1) & (MDSP_PROG_WORDS - 1)];
-    uint8_t  h   = w >> 8, l = w & 0xff;
     int      len = mdsp_ins_len(w);
+    if ((w & 0xfff0) == 0xbfe0 && mdsp_ins_len(w2) == 1) {
+        /* Round 14: BFEn wwww shifts acc right, then executes the one-word
+           instruction wwww. SpkVirt's downmix (BFE0 9053, BFE0 6152) halves
+           the front channels on the card, so n = 0 is a shift of 1; n + 1 for
+           other n is a GUESS (the DOS FM noise generator uses BFEA, BFEC). */
+        d->acc >>= (w & 15) + 1;
+        w  = w2;
+        w2 = 0;
+    }
+    uint8_t  h   = w >> 8, l = w & 0xff;
     uint16_t npc = pc + len;
     uint16_t a;
     int32_t  pend = -1;
@@ -521,7 +534,11 @@ step(mdsp_t *d)
             break;
         }
         case 0x60: d->acc += sx(rd(d, ea(d, l))); break;
-        case 0x61: d->acc += (int32_t) ((uint32_t) rd(d, ea(d, l)) << 16); break;
+        case 0x61: {                            /* round 14: saturates (SpkVirt's full-scale mix gave 7FFFh/8000h) */
+            int64_t sum = (int64_t) d->acc + (int32_t) ((uint32_t) rd(d, ea(d, l)) << 16);
+            d->acc = sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t) sum;
+            break;
+        }
         case 0x62: case 0x63:
             d->acc += sx(rd(d, ea(d, l))); break;
         case 0x6c: d->acc ^= rd(d, ea(d, l)); break;   /* round 6: XOR */
@@ -538,7 +555,7 @@ step(mdsp_t *d)
             d->acc = (int32_t) ((uint32_t) rd(d, ea(d, l)) << 16); break;
         /* product to accumulator (rounds 2, 4, 5): 70/72 acc += P, 71 acc = P,
            74 acc -= P; 72 also moves its operand up one word */
-        case 0x70: (void) ea(d, l); d->acc += d->p; break;
+        case 0x70: d->acc += d->p; d->t = (int16_t) rd(d, ea(d, l)); break;   /* round 14: T <- [mm] too, like 71 (SpkVirt's 71AD 54AC 70AD 54AC chains) */
         case 0x71: d->acc = d->p; d->t = (int16_t) rd(d, ea(d, l)); break;   /* round 12: T <- [mm] too (7180 then BE80 E9C8: P = 1110h x E9C8h) */
         case 0x72: a = ea(d, l); d->acc += d->p; wr(d, a + 1, rd(d, a)); break;
         case 0x77: a = ea(d, l); wr(d, a + 1, rd(d, a)); unknown(d, w); break; /* moves; rest unknown */
@@ -563,18 +580,20 @@ step(mdsp_t *d)
                 uint16_t cp   = d->reg[0x1f] + (in_r ? d->rpt_k * n : 0);
                 for (k = 0; k < n; k++) {
                     if (in_r && d->rpt_k == 0 && k == 0)
-                        d->acc = d->p;
+                        d->acc = 0;     /* round 14: the old P is dropped (SpkVirt's FIR, after BE04 left
+                                           the previous sample's last product in P); round 12 had P = 0 */
                     else
                         d->acc += d->p;
                     uint16_t x = rd(d, d->ptr[pn]);
                     d->p = (int32_t) ((int64_t) (int16_t) x * (int16_t) d->prog[(cp + k) & (MDSP_PROG_WORDS - 1)] << d->pshift);
                     if (h == 0xab)              /* AB also shifts the delay line: [p + 1] <- [p] (AB80: 1025h <- 5550h) */
                         wr(d, d->ptr[pn] + 1, x);
+                    uint16_t old = d->ptr[pn];
                     if (dir == 2)
                         d->ptr[pn]++;
                     else if (dir == 1)
                         d->ptr[pn]--;
-                    ring_wrap(d, pn);
+                    ring_wrap(d, pn, old);
                 }
                 d->step = 0;
                 mode_step(d, (uint8_t) (l & 0x8f));   /* select, no further step */
@@ -587,7 +606,8 @@ step(mdsp_t *d)
             d->t = (int16_t) rd(d, ea(d, l));
             break;
         case 0x54: case 0x55:                   /* P <- T x [rr], signed; acc kept (8001h x 7FFFh = C000FFFFh) */
-            d->p = (int32_t) d->t * (int16_t) rd(d, ea(d, l));
+            /* round 14: shifted by the product shift, as AA (SpkVirt's IIR; round 11 had shift 0) */
+            d->p = (int32_t) ((int64_t) d->t * (int16_t) rd(d, ea(d, l)) << d->pshift);
             break;
         case 0x5c: a = ea(d, l); wr(d, a, rd(d, a) ^ w2); break;   /* [rr] ^= imm (1110h ^ B800h = A910h) */
         case 0x5d: a = ea(d, l); wr(d, a, rd(d, a) | w2); break;   /* [rr] |= imm (1110h | 0020h = 1130h) */
@@ -597,6 +617,15 @@ step(mdsp_t *d)
             d->ptr[h & 7] = l;
             if (d->cur == (h & 7))
                 d->latch = l;
+            break;
+        case 0xff:
+            /* Round 14: FF cc is a delayed conditional return: the next two
+               instructions run, then the return. SpkVirt ends its mixing pass
+               with FF00 followed by "stp 0Fh, p2" (the output pointer update,
+               which the card does make) and runs its crosstalk section once,
+               not twice; FF44 after "sub acc, #11" is its "no output space" exit. */
+            if (cond_f(d, l) && d->sp > 0)     /* with an empty stack (round 11 tests) the card went on */
+                d->pend = pop(d), d->pend_n = 2;
             break;
         case 0xf5: case 0xf7:                   /* the next two words run only if the condition holds */
             if (!cond_f(d, l))
@@ -716,7 +745,11 @@ step(mdsp_t *d)
         case 0x75:                              /* round 6: P high word <- [rr] */
             d->p = (int32_t) (((uint32_t) rd(d, ea(d, l)) << 16) | ((uint32_t) d->p & 0xffff));
             break;
-        case 0x8c: case 0x8d: case 0xa4:        /* round 6: store an internal register (0 in tests) */
+        case 0x8d:                              /* round 14: [rr] <- high word of P
+                                                   (SpkVirt: 7324 54A9 8D52, centre x 2D50h; round 6 had P = 0) */
+            wr(d, ea(d, l), (uint16_t) ((uint32_t) d->p >> 16));
+            break;
+        case 0x8c: case 0xa4:                   /* round 6: store an internal register (0 in tests) */
             wr(d, ea(d, l), 0);
             break;
         case 0xa6:
@@ -793,13 +826,19 @@ step(mdsp_t *d)
             } else if (l == 0x10) {
                 d->acc <<= 1;                   /* round 12: AA80 BE04 BE1E BE10 doubled acc */
             } else if (l == 0x1e) {
-                ;                               /* no visible effect in round 12 */
+                /* Round 14: accB <- acc. SpkVirt keeps its first biquad's
+                   sum with it and takes it back with BE1F for the other
+                   channel; no visible effect in round 12 (the rate converter's
+                   BE04 BE1E BE10 only saves it). */
+                d->accb = d->acc;
+            } else if (l == 0x1f) {
+                d->acc = d->accb;               /* round 14: acc <- accB (round 6's "clear" had accB = 0) */
             } else if (l == 0x59) {
                 d->acc = 0;                     /* round 12: clears acc and P */
                 d->p   = 0;
             } else if (l == 0x80) {
                 d->p = d->t * (int16_t) w2;     /* round 12: BE80 nnnn: P <- T x imm */
-            } else if (l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f) {
+            } else if (l == 0x12 || l == 0x1c || l == 0x1d) {
                 d->acc = 0;                     /* GUESS for 59/1C-1F: they cleared acc in round 6 */
             } else if (l == 0x09 || l == 0x0c || l == 0x14 || l == 0x16) {
                 d->acc <<= 1;
@@ -985,6 +1024,7 @@ mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len)
             else P("mov   r%02X, #%04X", l, w[1]);
             break;
         case 0xef: P("ret?  cc=%02X", l); break;
+        case 0xff: P("dret  cc=%02X (2 slots)", l); break;
         default:
             if (n == 2) P("?%04X %04X", w[0], w[1]);
             else P("?%04X", w[0]);
