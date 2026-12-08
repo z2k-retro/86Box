@@ -941,8 +941,13 @@ idr_write(mst_chip_t *c, int idx, uint16_t val)
 {
     idx &= NR_IDRS - 1;
     if (idx == IDR_APU_DATA) {
+        /* each data write steps the pointer down one register: the DOS
+           MIDI path and ESMGR set up a channel by pointing at register 13
+           and writing 14 (or 13) words in a row, ending with register 0
+           (traces Dec 2026: the values land as register 13..0) */
         int p = c->idr[IDR_CRAM_PTR];
         apu_write(c, (p >> 4) & 0x3f, p & 0xf, val);
+        c->idr[IDR_CRAM_PTR] = (uint16_t) ((p & ~0x3ff) | ((p - 1) & 0x3ff));
         return;
     }
     c->idr[idx] = val;
