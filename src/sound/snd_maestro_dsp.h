@@ -66,6 +66,7 @@ struct mdsp_t {
     uint8_t  tc;    /* bit-test flag (4n rr) */
     int32_t  pend;  /* delayed branch target (round 11), -1 none */
     uint8_t  pend_n; /* instructions until it is taken, this one included */
+    uint8_t  pend_call; /* round 13: the pending branch is a call (7E) */
     uint8_t  pshift; /* product shift for AA/AB (0F rr; round 12) */
     uint16_t rpt_k;  /* iteration of the current BEC5/BB repeat, from 0 */
     uint8_t  skip;  /* words still to skip after F5/F6/F7 (round 11) */

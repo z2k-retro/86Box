@@ -169,11 +169,16 @@ mode_step(mdsp_t *d, uint8_t m)
         d->ptr[d->cur] -= 1;
     else if (mod == 2)
         d->ptr[d->cur] += 1;
-    if (mod == 1 || mod == 2)
+    else if (mod == 6)                  /* round 13: += index register 18h (SpkVirt sets it to 2
+                                           and stores a table's odd words with mode E0) */
+        d->ptr[d->cur] += d->reg[0x18];
+    else if (mod == 5)                  /* GUESS: -= register 18h */
+        d->ptr[d->cur] -= d->reg[0x18];
+    if (mod == 1 || mod == 2 || mod == 5 || mod == 6)
         ring_wrap(d, d->cur);
     if (m & 8)
         d->cur = m & 7;
-    d->latch = d->ptr[d->cur];       /* modes 4-7: no visible step (round 4) */
+    d->latch = d->ptr[d->cur];       /* modes 4 and 7: no visible step (round 4; 5/6 were 0 there) */
 }
 
 /* effective address of operand rr: direct, or the latched address */
@@ -404,10 +409,13 @@ step(mdsp_t *d)
     uint16_t npc = pc + len;
     uint16_t a;
     int32_t  pend = -1;
+    int      pcall = 0;
 
     if (d->pend >= 0 && --d->pend_n == 0) {    /* last delay slot: jump after it */
-        pend    = d->pend;
-        d->pend = -1;
+        pend         = d->pend;
+        pcall        = d->pend_call;
+        d->pend      = -1;
+        d->pend_call = 0;
     }
     if (d->skip) {                              /* F5/F6/F7 condition false: words skipped */
         d->skip--;
@@ -625,10 +633,15 @@ step(mdsp_t *d)
             } else
                 unknown(d, w);
             break;
-        case 0x7e:                              /* 7E mm aaaa: delayed jump like 7D (7E8B B801: 9030/9831 ran, then gone) */
+        case 0x7e:
+            /* 7E mm aaaa: delayed call (round 11 saw only the two delay
+               slots run, then the jump). Round 13: SpkVirt calls its
+               per-channel filter at 0979h twice with "ldp p1, 1Ah; 7E89 0979"
+               and "ldp p1, 1Bh; 7E89 0979"; it ends with EF00, and the card
+               updated both channels' table entries. */
             if (l & 0x80) {
                 mode_step(d, l);
-                d->pend = w2, d->pend_n = 2;
+                d->pend = w2, d->pend_n = 2, d->pend_call = 1;
             } else
                 unknown(d, w);
             break;
@@ -706,7 +719,19 @@ step(mdsp_t *d)
         case 0x8c: case 0x8d: case 0xa4:        /* round 6: store an internal register (0 in tests) */
             wr(d, ea(d, l), 0);
             break;
-        case 0xa6: case 0xac:                   /* round 6: store an internal register (FFFFh in tests) */
+        case 0xa6:
+            /* Round 13: table read. [@mm] <- program memory at acc (+1 per
+               repeat). SpkVirt copies its 16-word table at 0866h into 201Ch
+               with "ld acc,#0866; rpt 16; A6A0". Round 6 read empty program
+               memory, hence FFFFh there. */
+            {
+                uint16_t pa = (uint16_t) (d->acc + (d->rpt ? d->rpt_k : 0));
+                /* only 0000-03FFh and 0800-0BFFh exist; rounds 2 and 6 read
+                   FFFFh at 1234h and similar */
+                wr(d, ea(d, l), ((pa & 0xf000) || (pa & 0x0400)) ? 0xffff : d->prog[pa]);
+            }
+            break;
+        case 0xac:                              /* round 6: store an internal register (FFFFh in tests) */
             wr(d, ea(d, l), 0xffff);
             break;
         case 0x0d:
@@ -746,7 +771,10 @@ step(mdsp_t *d)
                 unknown(d, w);
             break;
         case 0xbe:
-            if (l == 0xc5) {                    /* repeat next instruction w2 + 1 times */
+            if (l == 0xc5 || l == 0xc4) {       /* repeat next instruction w2 + 1 times.
+                                                   Round 13: SpkVirt's "BEC4 0253; st @p0+" clears
+                                                   202Ch-227Fh on the card, so C4 repeats too
+                                                   (how it differs from C5 is unknown) */
                 d->rpt    = w2 + 1;
                 d->rpt_pc = npc;
                 d->rpt_k  = 0;
@@ -854,8 +882,11 @@ step(mdsp_t *d)
         if (--d->blk > 0)
             npc = d->blk_start;
     }
-    if (pend >= 0)                              /* this was a delay slot */
+    if (pend >= 0) {                            /* this was a delay slot */
+        if (pcall)
+            push(d, npc);
         npc = (uint16_t) pend;
+    }
     d->pc = npc;
     d->steps++;
 }
@@ -931,6 +962,8 @@ mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len)
         case 0x74: P("sub   acc, P"); break;
         case 0x79: P("jmp   %04X", w[1]); break;
         case 0x7a: P("call  %04X", w[1]); break;
+        case 0x7e: P("dcall %04X (2 slots)", w[1]); break;
+        case 0xa6: P("tblr  %02X <- prog[acc]", l); break;
         case 0x80: P("st    %s, latch", op); break;
         case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87: P("stp   %s, p%d", op, h & 7); break;
         case 0x88: P("mov   r%02X, acc", l); break;
@@ -942,7 +975,7 @@ mdsp_disasm(const uint16_t *w, uint16_t pc, char *buf, int len)
         case 0xba: P("sub   acc, #%02X", l); break;
         case 0xbc: P("page  %02X", l); break;
         case 0xbe:
-            if (l == 0xc5) P("rpt   %d", w[1] + 1);
+            if (l == 0xc5 || l == 0xc4) P("rpt   %d", w[1] + 1);
             else if (l == 0xc6) P("loop  to %04X", w[1]);
             else P("ctl   %02X%s", l, n == 2 ? " +imm" : "");
             break;
