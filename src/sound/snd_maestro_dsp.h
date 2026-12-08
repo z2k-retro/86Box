@@ -64,6 +64,9 @@ struct mdsp_t {
     uint16_t blkmove; /* offset within an A9 block copy */
     uint8_t  dp;    /* data page (BCnn) */
     uint8_t  tc;    /* bit-test flag (4n rr) */
+    int32_t  pend;  /* delayed branch target (round 11), -1 none */
+    uint8_t  pend_n; /* instructions until it is taken, this one included */
+    uint8_t  skip;  /* words still to skip after F5/F6/F7 (round 11) */
     uint16_t reg[0x80];
 
     uint16_t stack[16];

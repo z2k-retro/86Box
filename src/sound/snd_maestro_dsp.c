@@ -50,11 +50,14 @@ two_word(uint16_t w)
 {
     uint8_t h = w >> 8, l = w & 0xff;
     switch (h) {
-        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0xBF: case 0x5D: case 0x5E:
+        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0xBF: case 0x5C: case 0x5D: case 0x5E:
             return 1;
+        /* round 11: one-word predicates and ops among the E/F groups */
+        case 0xE5: case 0xF5: case 0xF6: case 0xF7: case 0xFC: case 0xFD: case 0xFE:
+            return 0;
         case 0xBE:
             return (l & 0x80) != 0;
-        case 0x7B: case 0x7C: case 0x7D: case 0x7F:
+        case 0x7B: case 0x7C: case 0x7D: case 0x7E: case 0x7F:
         case 0xA9:                     /* A9A0 05C0: the kernel's WaveCache refill */
             return (l & 0x80) != 0;
         default:
@@ -207,6 +210,14 @@ cond(const mdsp_t *d, uint8_t cc)
     return r;
 }
 
+/* round 11: the F5/F7/E5 predicates and the delayed branches use the same
+   field, but cc 01 is "always" there */
+static int
+cond_f(const mdsp_t *d, uint8_t cc)
+{
+    return cond(d, (uint8_t) (cc & ~1));
+}
+
 static void
 unknown(mdsp_t *d, uint16_t w)
 {
@@ -248,6 +259,8 @@ mdsp_reset(mdsp_t *d)
     d->step    = 0;
     d->latch   = 0;
     d->sp      = 0;
+    d->pend    = -1;
+    d->skip    = 0;
     d->rpt     = 0;
     d->blk     = 0;
     d->running = 1;
@@ -390,6 +403,18 @@ step(mdsp_t *d)
     int      len = mdsp_ins_len(w);
     uint16_t npc = pc + len;
     uint16_t a;
+    int32_t  pend = -1;
+
+    if (d->pend >= 0 && --d->pend_n == 0) {    /* last delay slot: jump after it */
+        pend    = d->pend;
+        d->pend = -1;
+    }
+    if (d->skip) {                              /* F5/F6/F7 condition false: words skipped */
+        d->skip--;
+        d->pc = pc + 1;
+        d->steps++;
+        return;
+    }
 
     if (h >= 0x10 && h <= 0x1f) {               /* acc = [rr] << n */
         d->acc = sx(rd(d, ea(d, l))) << (h & 15);
@@ -415,6 +440,13 @@ step(mdsp_t *d)
                 take = cond(d, l); break;
             case 0xec: case 0xed:               /* GUESS: computed targets, not understood */
                 unknown(d, w); take = 0; break;
+            case 0xe5:
+                /* round 11: E5 cc runs the next instruction only if the
+                   condition holds (one word; the DOS FM program's E500 9019) */
+                take = 0;
+                if (!cond_f(d, l))
+                    npc = pc + 1 + mdsp_ins_len(w2);
+                break;
             default:
                 take = 0; break;                /* E4-E7, EA, EE: never on acc */
         }
@@ -443,7 +475,11 @@ step(mdsp_t *d)
         case 0x09: case 0x89:
             npc = pop(d);
             break;
-        case 0x5f: case 0xa2:                  /* returned with low byte 00h/80h (round 4) */
+        case 0x5f:                              /* round 11: a return whatever the low byte; the bit-test flag read 0 after it */
+            npc = pop(d);
+            d->tc = 0;
+            break;
+        case 0xa2:                              /* returned with low byte 00h/80h (round 4) */
             if (l == 0x00 || l == 0x80)
                 npc = pop(d);
             else
@@ -521,6 +557,74 @@ step(mdsp_t *d)
                 unknown(d, w);
             break;
         case 0x74: (void) ea(d, l); d->acc -= d->p; break;
+        /* ---- round 11 (Dec 2026), from the programs' own instruction words */
+        case 0x73:                              /* T <- [rr] (7311 5414: P = 15; acc kept) */
+            d->t = (int16_t) rd(d, ea(d, l));
+            break;
+        case 0x54: case 0x55:                   /* P <- T x [rr], signed; acc kept (8001h x 7FFFh = C000FFFFh) */
+            d->p = (int32_t) d->t * (int16_t) rd(d, ea(d, l));
+            break;
+        case 0x5c: a = ea(d, l); wr(d, a, rd(d, a) ^ w2); break;   /* [rr] ^= imm (1110h ^ B800h = A910h) */
+        case 0x5d: a = ea(d, l); wr(d, a, rd(d, a) | w2); break;   /* [rr] |= imm (1110h | 0020h = 1130h) */
+        case 0x5e: a = ea(d, l); wr(d, a, rd(d, a) & w2); break;   /* [rr] &= imm (1110h & FF8Fh = 1100h) */
+        case 0xb0: case 0xb1: case 0xb2: case 0xb3:
+        case 0xb4: case 0xb5: case 0xb6: case 0xb7:  /* pointer n <- ii (B103: p1 = 0003h) */
+            d->ptr[h & 7] = l;
+            if (d->cur == (h & 7))
+                d->latch = l;
+            break;
+        case 0xf5: case 0xf7:                   /* the next two words run only if the condition holds */
+            if (!cond_f(d, l))
+                d->skip = 2;
+            break;
+        case 0xf6:                              /* GUESS: never ran the next two words in round 11 (another flag?) */
+            d->skip = 2;
+            break;
+        case 0xf2: case 0xf3: case 0xfb:
+            /* delayed conditional jumps: the next two instructions run
+               first (F200 then B810 9030: both ran, then the jump). F2 also
+               needs the bit-test flag clear. */
+            if (cond_f(d, l) && (h != 0xf2 || !d->tc))
+                d->pend = w2, d->pend_n = 2;
+            break;
+        case 0x7d:                              /* 7D80 aaaa: delayed jump */
+            if (l & 0x80) {
+                mode_step(d, l);
+                d->pend = w2, d->pend_n = 2;
+            } else
+                unknown(d, w);
+            break;
+        case 0x7f:                              /* 7F mm aaaa: delayed jump (taken with p7 = 0 and 3); GUESS: a loop form */
+            if (l & 0x80) {
+                mode_step(d, l);
+                d->pend = w2, d->pend_n = 2;
+            } else
+                unknown(d, w);
+            break;
+        case 0x7e:                              /* 7E mm aaaa: delayed jump like 7D (7E8B B801: 9030/9831 ran, then gone) */
+            if (l & 0x80) {
+                mode_step(d, l);
+                d->pend = w2, d->pend_n = 2;
+            } else
+                unknown(d, w);
+            break;
+        case 0xad:
+            /* AD mm: move [pointer] to data address r1F, r1F + 1. GUESS from
+               the DOS-box FM kernel's refill handler: r1F <- [1307h], then
+               16 x ADA0 copies the 16 synthesized words into the WaveCache
+               lines of channels 56/57 (the Windows kernel does the same with
+               A9A0 05C0h). */
+            a = ea(d, l);
+            wr(d, d->reg[0x1f], rd(d, a));
+            d->reg[0x1f]++;
+            break;
+        case 0x7c:                              /* 7C ii (bit 7 clear): current pointer -= ii (7C18: 1020h -> 1008h) */
+            if (!(l & 0x80)) {
+                d->ptr[d->cur] -= l;
+                d->latch = d->ptr[d->cur];
+            } else
+                unknown(d, w);
+            break;
         case 0x79: npc = w2; break;             /* JMP */
         case 0x7b:
             /* 7B mm aaaa, a counted loop: steps the current pointer like any
@@ -625,7 +729,9 @@ step(mdsp_t *d)
                 d->acc = ~d->acc;               /* round 6 */
             } else if (l == 0x02) {
                 d->acc = -d->acc;
-            } else if (l == 0x03 || l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f || l == 0x59) {
+            } else if (l == 0x03) {
+                d->acc = d->p;                  /* round 11: 5480 BE03 gave acc = P (round 6 had P = 0) */
+            } else if (l == 0x12 || l == 0x1c || l == 0x1d || l == 0x1f || l == 0x59) {
                 d->acc = 0;                     /* GUESS for 59/1C-1F: they cleared acc in round 6 */
             } else if (l == 0x09 || l == 0x0c || l == 0x14 || l == 0x16) {
                 d->acc <<= 1;
@@ -707,6 +813,8 @@ step(mdsp_t *d)
         if (--d->blk > 0)
             npc = d->blk_start;
     }
+    if (pend >= 0)                              /* this was a delay slot */
+        npc = (uint16_t) pend;
     d->pc = npc;
     d->steps++;
 }
