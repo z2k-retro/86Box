@@ -141,6 +141,15 @@ mdsp_host_write(mdsp_t *d, int space, uint16_t addr, uint16_t val)
 /* Round 14: only a pointer that was inside its ring wraps. SpkVirt points
    pointer 5 at IIR coefficients (2026h) below its ring (r1E still 0Dh from
    the FIR) and the card reads them there. */
+/* Saturate to the 32-bit accumulator. GUESS (not probed): the card does
+   not wrap. Without it the rate converter's filter overshoot on loud waveOut
+   audio (Slave Zero's gunfire) wrapped from +1 to -1, heard as clicks. */
+static inline int32_t
+sat32(int64_t v)
+{
+    return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int32_t) v;
+}
+
 static void
 ring_wrap(mdsp_t *d, int n, uint16_t old)
 {
@@ -540,7 +549,7 @@ step(mdsp_t *d)
             break;
         }
         case 0x62: case 0x63:
-            d->acc += sx(rd(d, ea(d, l))); break;
+            d->acc = sat32((int64_t) d->acc + sx(rd(d, ea(d, l)))); break;
         case 0x6c: d->acc ^= rd(d, ea(d, l)); break;   /* round 6: XOR */
         case 0x6d: d->acc |= rd(d, ea(d, l)); break;   /* round 6: OR */
         case 0x64: d->acc -= sx(rd(d, ea(d, l))) + 1; break;   /* round 6: acc + ~x */
@@ -583,7 +592,7 @@ step(mdsp_t *d)
                         d->acc = 0;     /* round 14: the old P is dropped (SpkVirt's FIR, after BE04 left
                                            the previous sample's last product in P); round 12 had P = 0 */
                     else
-                        d->acc += d->p;
+                        d->acc = sat32((int64_t) d->acc + d->p);
                     uint16_t x = rd(d, d->ptr[pn]);
                     d->p = (int32_t) ((int64_t) (int16_t) x * (int16_t) d->prog[(cp + k) & (MDSP_PROG_WORDS - 1)] << d->pshift);
                     if (h == 0xab)              /* AB also shifts the delay line: [p + 1] <- [p] (AB80: 1025h <- 5550h) */
@@ -822,9 +831,9 @@ step(mdsp_t *d)
             } else if (l == 0x03) {
                 d->acc = d->p;                  /* round 11: 5480 BE03 gave acc = P (round 6 had P = 0) */
             } else if (l == 0x04) {
-                d->acc += d->p;                 /* round 12: 7311 5414 BE04: acc = 15 */
+                d->acc = sat32((int64_t) d->acc + d->p);   /* round 12: 7311 5414 BE04: acc = 15 */
             } else if (l == 0x10) {
-                d->acc <<= 1;                   /* round 12: AA80 BE04 BE1E BE10 doubled acc */
+                d->acc = sat32((int64_t) d->acc * 2);      /* round 12: AA80 BE04 BE1E BE10 doubled acc */
             } else if (l == 0x1e) {
                 /* Round 14: accB <- acc. SpkVirt keeps its first biquad's
                    sum with it and takes it back with BE1F for the other
