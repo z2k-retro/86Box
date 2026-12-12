@@ -179,6 +179,7 @@ struct mst_chip_t {
     int      dsp_on;          /* control B bit 0 as last seen */
     uint16_t fm_line[3][16];  /* DSP-fed channel pairs 56/57, 58/59, 60/61: line being played */
     int      fm_pos[3];
+    uint32_t fm_frac[3];      /* their step accumulated (8.16); DOS FM plays at 0.25 */
 
     /* Legacy FM (388h-38Bh). The chip latches the register index and data
        and raises DSP interrupt 1 ("ASSP FM", datasheet table 10); the DOS
@@ -851,8 +852,22 @@ fm_frame(mst_chip_t *c)
     for (int p = 0; p < 3; p++) {
         int a = 56 + p * 2, b = a + 1;
         int ma = (c->apu[a][0] >> 4) & 0xf, mb = (c->apu[b][0] >> 4) & 0xf;
-        if (!((c->rt[a].running && dsp_fed(c, a, ma)) || (c->rt[b].running && dsp_fed(c, b, mb))))
+        int on_a = c->rt[a].running && dsp_fed(c, a, ma);
+        if (!(on_a || (c->rt[b].running && dsp_fed(c, b, mb))))
             continue;
+        /* Advance at the channels' own rate: the Windows rate converter's
+           pair runs at step 1.0, the DOS FM pair at 0.25 (12 kHz). Before,
+           every pair asked for a refill each 8 output frames, four times too
+           often for DOS FM (the card's own refills, round 16 fmreplay, come
+           at the channel rate). */
+        int      ch   = on_a ? a : b;
+        uint32_t step = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8);
+        c->fm_frac[p] += step ? step : 0x10000;
+        if (c->fm_frac[p] < 0x10000)
+            continue;
+        c->fm_frac[p] -= 0x10000;
+        if (c->fm_frac[p] >= 0x10000)
+            c->fm_frac[p] &= 0xffff;
         if (++c->fm_pos[p] >= FM_FRAMES) {
             c->fm_pos[p] = 0;
             memcpy(c->fm_line[p], &c->wc[0x1c0 + p * 16], sizeof(c->fm_line[p]));

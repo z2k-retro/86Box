@@ -50,7 +50,9 @@ two_word(uint16_t w)
 {
     uint8_t h = w >> 8, l = w & 0xff;
     switch (h) {
-        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0xBF: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        case 0xBF:
+            return (l & 0xf0) != 0xe0;     /* round 16: BFEn is one word (acc >>= n + 1) */
+        case 0x79: case 0x7A: case 0xAE: case 0xAF: case 0x0C: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
             return 1;
         /* round 11: one-word predicates and ops among the E/F groups */
         case 0xE5: case 0xF5: case 0xF6: case 0xF7: case 0xFC: case 0xFD: case 0xFE:
@@ -81,6 +83,10 @@ dmem(mdsp_t *d, uint16_t a)
         return &d->data[a];
     if (a >= 0x0400 && a < 0x0600) /* WaveCache window (datasheet table 7) */
         return d->wcache ? &d->wcache[a - 0x0400] : &d->data[a];
+    if (a < 0x1000)                /* round 16: the DSP sees the host's mirror of 1000h-17FFh too:
+                                      the DOS FM kernel's interrupt 1 handler stores each OPL
+                                      register at its index (the card's 1000h-11FFh fill up) */
+        return &d->data[0x1000 + (a & 0x7ff)];
     return NULL;
 }
 
@@ -418,15 +424,6 @@ step(mdsp_t *d)
     uint16_t w   = d->prog[pc & (MDSP_PROG_WORDS - 1)];
     uint16_t w2  = d->prog[(pc + 1) & (MDSP_PROG_WORDS - 1)];
     int      len = mdsp_ins_len(w);
-    if ((w & 0xfff0) == 0xbfe0 && mdsp_ins_len(w2) == 1) {
-        /* Round 14: BFEn wwww shifts acc right, then executes the one-word
-           instruction wwww. SpkVirt's downmix (BFE0 9053, BFE0 6152) halves
-           the front channels on the card, so n = 0 is a shift of 1; n + 1 for
-           other n is a GUESS (the DOS FM noise generator uses BFEA, BFEC). */
-        d->acc >>= (w & 15) + 1;
-        w  = w2;
-        w2 = 0;
-    }
     uint8_t  h   = w >> 8, l = w & 0xff;
     uint16_t npc = pc + len;
     uint16_t a;
@@ -474,7 +471,13 @@ step(mdsp_t *d)
                 /* round 11: E5 cc runs the next instruction only if the
                    condition holds (one word; the DOS FM program's E500 9019) */
                 take = 0;
-                if (!cond_f(d, l))
+                /* Rounds 15/16: E500 runs the next instruction only if the
+                   bit-test flag is set. The DOS FM program uses "btst; op;
+                   E500; op2" throughout its voice loop, and the card's 1310h
+                   (400F tests bit 15 of 0001h, so E500 BE01 is skipped) needs
+                   it. Round 11's E500 tests ran it with the flag both "set"
+                   and "clear"; the flag there was probably left set. */
+                if (l == 0x00 ? !d->tc : !cond_f(d, l))
                     npc = pc + 1 + mdsp_ins_len(w2);
                 break;
             default:
@@ -902,6 +905,14 @@ step(mdsp_t *d)
                 unknown(d, w);
             break;
         case 0xbf:
+            if ((l & 0xf0) == 0xe0) {
+                /* Rounds 14-16: BFEn (one word): acc >>= n + 1, arithmetic.
+                   SpkVirt's downmix halves the front channels with BFE0; the
+                   DOS FM noise generator takes its tap with BFE8 (>> 9); the
+                   FM voice loop does BFE7 then BFB0 00FF (a table index). */
+                d->acc >>= (l & 15) + 1;
+                break;
+            }
             if (l >= 0x80 && l < 0xe0) {
                 /* BF8n-BFDn nnnn: acc op (imm << n). 8 load (round 2);
                    9 add, A subtract, B AND, C OR, D XOR from the kernel:
