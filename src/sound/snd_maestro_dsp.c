@@ -548,7 +548,9 @@ step(mdsp_t *d)
             d->acc = sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t) sum;
             break;
         }
-        case 0x62: case 0x63:
+        case 0x62:                              /* round 15: unsigned (the DOS FM noise LFSR adds its low word) */
+            d->acc = sat32((int64_t) d->acc + rd(d, ea(d, l))); break;
+        case 0x63:
             d->acc = sat32((int64_t) d->acc + sx(rd(d, ea(d, l)))); break;
         case 0x6c: d->acc ^= rd(d, ea(d, l)); break;   /* round 6: XOR */
         case 0x6d: d->acc |= rd(d, ea(d, l)); break;   /* round 6: OR */
@@ -849,9 +851,22 @@ step(mdsp_t *d)
                 d->p = d->t * (int16_t) w2;     /* round 12: BE80 nnnn: P <- T x imm */
             } else if (l == 0x12 || l == 0x1c || l == 0x1d) {
                 d->acc = 0;                     /* GUESS for 59/1C-1F: they cleared acc in round 6 */
-            } else if (l == 0x09 || l == 0x0c || l == 0x14 || l == 0x16) {
+            } else if (l == 0x14) {
+                /* Round 15: shift left through the carry. The DOS FM noise
+                   generator (a 23-bit XNOR LFSR, taps 22 and 9, as the
+                   OPL3's) does ">>9; BE17" to put the feedback bit in the
+                   carry, then loads the state and does BE14. */
+                uint32_t a = (uint32_t) d->acc;
+                d->acc   = (int32_t) ((a << 1) | d->carry);
+                d->carry = a >> 31;
+            } else if (l == 0x17) {
+                d->carry = d->acc & 1;          /* round 15: shift right, bit 0 to the carry */
+                d->acc >>= 1;
+            } else if (l == 0x1a) {
+                d->acc ^= d->accb;              /* round 15: acc ^= second accumulator (the LFSR's tap XOR) */
+            } else if (l == 0x09 || l == 0x0c || l == 0x16) {
                 d->acc <<= 1;
-            } else if (l == 0x0a || l == 0x0d || l == 0x15 || l == 0x17) {
+            } else if (l == 0x0a || l == 0x0d || l == 0x15) {
                 d->acc >>= 1;
             } else if (l == 0x19) {
                 d->acc -= 1;

@@ -56,7 +56,8 @@ struct mdsp_t {
     uint16_t pc;
     int32_t  acc;
     int32_t  p;     /* product */
-    int32_t  accb;  /* round 14: second accumulator (BE1E saves acc, BE1F loads it) */
+    int32_t  accb;
+    uint8_t  carry; /* round 15: shift carry (BE17 out, BE14 in) */  /* round 14: second accumulator (BE1E saves acc, BE1F loads it) */
     int16_t  t;     /* multiplier input */
     uint16_t ptr[8];
     uint16_t latch; /* address the next pointer-mode access uses */
