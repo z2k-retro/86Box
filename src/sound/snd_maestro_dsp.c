@@ -859,6 +859,9 @@ step(mdsp_t *d)
                 npc = pop(d);                   /* round 8: return from interrupt, interrupts on */
                 irq_return(d);
                 d->ie = 1;
+            } else if (l == 0x3a && d->sp > 0) {
+                npc  = pop(d);                  /* GUESS (round 15 checks): outside an interrupt, a */
+                d->ie = 1;                      /* return from a call, interrupts on */
             } else if (l == 0x30) {
                 /* Call the address in acc. The kernel's main loop walks a
                    task list (1020h: 0800h = the rate converter), loads each
