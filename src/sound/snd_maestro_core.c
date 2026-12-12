@@ -784,6 +784,20 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
     if (mode < APU_16BIT_LINEAR || mode > APU_8BIT_STEREO)
         return 0.0f;
     if (dsp_fed(c, ch, mode)) {
+        /* The address still counts on, as on any channel (real card,
+           dxdiag DirectSound: ESMGR writes a small value into 58's
+           address every 32 ms and reads back about 600h, i.e. the frames
+           elapsed; 59's address keeps cycling through its 256-word loop).
+           ESMGR times its streams by it. */
+        {
+            uint32_t st = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8);
+            uint32_t a  = apu_addr(c, ch);
+            rt->frac += st;
+            for (uint32_t k = rt->frac >> 16; k; k--)
+                a = apu_next(c, ch, a);
+            rt->frac &= 0xffff;
+            apu_set_addr(c, ch, a);
+        }
         if (c->fm_stub && dos_fm_loaded(c))
             return 0.0f;
         if (c->dsp_mode == MST_DSP_EMULATED)
@@ -1031,8 +1045,13 @@ idr_read(mst_chip_t *c, int idx)
 {
     idx &= NR_IDRS - 1;
     if (idx == IDR_APU_DATA) {
-        int p = c->idr[IDR_CRAM_PTR];
-        return c->apu[(p >> 4) & 0x3f][p & 0xf];
+        int p = c->idr[IDR_CRAM_PTR], ch = (p >> 4) & 0x3f;
+        /* register 4's low byte reads the fraction of the current
+           address while the channel plays (real card, dxdiag DirectSound:
+           4056h, 4174h, 20B2h... where 4000h/2000h was written) */
+        if ((p & 0xf) == 4 && c->rt[ch].running)
+            return (c->apu[ch][4] & 0xff00) | ((c->rt[ch].frac >> 8) & 0xff);
+        return c->apu[ch][p & 0xf];
     }
     return c->idr[idx];
 }
