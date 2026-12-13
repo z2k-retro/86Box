@@ -363,6 +363,8 @@ host_codec_adc(void *priv, float *l, float *r, int n)
     }
 }
 
+static void tr_emit(void *priv, const char *line);
+
 static void
 maestro_block(void *priv)
 {
@@ -375,6 +377,8 @@ maestro_block(void *priv)
     maestro_in_update(dev);
     mst_run_block(dev->chip, dev->out);
     dev->frames += MST_BLOCK;
+    if (dev->tracef)
+        mst_watch_buffers(dev->chip, tr_emit, dev);
 
     if (dev->codec) {
         ac97_codec_getattn(dev->codec, 0x02, &ml, &mr);
@@ -450,6 +454,13 @@ static double
 trace_time(const maestro_t *dev)
 {
     return (double) dev->frames / MST_RATE;
+}
+
+static void
+tr_emit(void *priv, const char *line)
+{
+    maestro_t *dev = (maestro_t *) priv;
+    fprintf(dev->tracef, "%11.6f  %s\n", trace_time(dev), line);
 }
 
 static uint32_t

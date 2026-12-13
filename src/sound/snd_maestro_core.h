@@ -90,6 +90,12 @@ extern void mst_ext_irq(mst_chip_t *c, uint8_t bits, int set);
    front L, front R, rear L, rear R as floats (1.0 = full scale), before
    the codec's volume controls. */
 extern void mst_run_block(mst_chip_t *c, float *out);
+/* Diagnostics: for each playing 16-bit channel whose loop is at most 16 KB,
+   compare its loop in guest memory with the copy taken on the last call and
+   report what the guest wrote meanwhile (one line per channel that changed:
+   channel, play offset, first and last changed byte offsets, bytes changed,
+   of them now zero, loop size). Calls emit(priv, line). */
+extern void mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), void *priv);
 
 /* Diagnostics. */
 extern int      mst_debug_active_apus(const mst_chip_t *c);

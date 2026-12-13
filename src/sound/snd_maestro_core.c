@@ -964,6 +964,62 @@ mst_capture_active(const mst_chip_t *c)
 }
 
 void
+mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), void *priv)
+{
+    static uint8_t *shadow[MST_NR_APUS];
+    static uint32_t sh_addr[MST_NR_APUS], sh_len[MST_NR_APUS];
+    uint8_t         cur[16384];
+    char            buf[160];
+
+    if (!c->host.mem_read)
+        return;
+    for (int ch = 0; ch < MST_NR_APUS; ch++) {
+        int mode = (c->apu[ch][0] >> 4) & 0xf;
+        if (!c->rt[ch].running || (mode != APU_16BIT_LINEAR && (mode != APU_16BIT_STEREO || (ch & 1)))
+            || dsp_fed(c, ch, mode)) {
+            sh_len[ch] = 0;
+            continue;
+        }
+        uint32_t loop  = c->apu[ch][7];
+        uint32_t a     = apu_addr(c, ch);
+        uint32_t start = ((a & 0xff0000) | c->apu[ch][6]) - loop;
+        uint32_t fsz   = (mode == APU_16BIT_STEREO) ? 4 : 2;
+        uint32_t len   = loop * fsz;
+        uint32_t base  = (mode == APU_16BIT_STEREO) ? wc_map(c, (start << 1) & 0x7fffff) : wc_map(c, start & 0x7fffff);
+        if (!loop || len > sizeof(cur))
+            continue;
+        c->host.mem_read(c->host.priv, base, cur, len);
+        uint32_t pos = ((a & 0xffff) - (start & 0xffff)) & 0xffff;
+        if (!shadow[ch])
+            shadow[ch] = malloc(sizeof(cur));
+        if (sh_len[ch] != len || sh_addr[ch] != base) {
+            memcpy(shadow[ch], cur, len);
+            sh_len[ch]  = len;
+            sh_addr[ch] = base;
+            snprintf(buf, sizeof buf, "BW %d new base %08x len %u pos %u", ch, base, len, pos * fsz);
+            emit(priv, buf);
+            continue;
+        }
+        int32_t  lo = -1, hi = -1;
+        uint32_t n = 0, z = 0;
+        for (uint32_t i = 0; i < len; i++) {
+            if (cur[i] != shadow[ch][i]) {
+                if (lo < 0)
+                    lo = i;
+                hi = i;
+                n++;
+                z += (cur[i] == 0);
+            }
+        }
+        if (n) {
+            memcpy(shadow[ch], cur, len);
+            snprintf(buf, sizeof buf, "BW %d pos %u lo %d hi %d n %u z %u len %u", ch, pos * fsz, lo, hi, n, z, len);
+            emit(priv, buf);
+        }
+    }
+}
+
+void
 mst_run_block(mst_chip_t *c, float *out)
 {
     uint16_t rbdest    = c->io[IO_RB_DEST] | (c->io[IO_RB_DEST + 1] << 8);
