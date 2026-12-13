@@ -968,8 +968,34 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
 {
     static uint8_t *shadow[MST_NR_APUS];
     static uint32_t sh_addr[MST_NR_APUS], sh_len[MST_NR_APUS];
+    /* the guest buffer a channel's data is copied from (found once by
+       searching guest memory for the first data written into a channel),
+       watched the same way: 32 KB around the match */
+    static uint8_t  src_shadow[32768], src_cur[32768];
+    static uint32_t src_base, src_match;
+    static int      src_state; /* 0 = not searched, 1 = watching, 2 = not found */
     uint8_t         cur[16384];
     char            buf[200];
+
+    if (src_state == 1) {
+        c->host.mem_read(c->host.priv, src_base, src_cur, sizeof(src_cur));
+        int32_t  lo = -1, hi = -1;
+        uint32_t n = 0, z = 0;
+        for (uint32_t i = 0; i < sizeof(src_cur); i++)
+            if (src_cur[i] != src_shadow[i]) {
+                if (lo < 0)
+                    lo = i;
+                hi = i;
+                n++;
+                z += !src_cur[i];
+            }
+        if (n) {
+            memcpy(src_shadow, src_cur, sizeof(src_cur));
+            snprintf(buf, sizeof buf, "BS from %d to %d n %u z %u (offsets from %08x)",
+                     lo - (int32_t) (src_match - src_base), hi - (int32_t) (src_match - src_base), n, z, src_match);
+            emit(priv, buf);
+        }
+    }
 
     if (!c->host.mem_read)
         return;
@@ -1043,6 +1069,35 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
                         best = run, bstart = rstart;
                 } else
                     run = 0;
+            }
+            if (src_state == 0 && n >= 2048 && wlo + 64 <= len) {
+                int nz = 0;
+                for (int i = 0; i < 64; i++)
+                    nz += cur[wlo + i] != 0;
+                if (nz >= 48) {
+                    static uint8_t blk[65536];
+                    src_state = 2;
+                    for (uint32_t a = 0; a < 0x10000000u && src_state == 2; a += 65536 - 64) {
+                        c->host.mem_read(c->host.priv, a, blk, sizeof(blk));
+                        for (uint32_t i = 0; i + 64 <= sizeof(blk); i += 4) {
+                            uint32_t m = a + i;
+                            if (m >= base && m < base + len)
+                                continue;
+                            if (!memcmp(blk + i, cur + wlo, 64)) {
+                                src_match = m;
+                                src_base  = (m > 16384) ? m - 16384 : 0;
+                                src_state = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (src_state == 1) {
+                        c->host.mem_read(c->host.priv, src_base, src_shadow, sizeof(src_shadow));
+                        snprintf(buf, sizeof buf, "BS source of ch %d offset %u found at %08x", ch, wlo, src_match);
+                    } else
+                        snprintf(buf, sizeof buf, "BS source of ch %d not found", ch);
+                    emit(priv, buf);
+                }
             }
             memcpy(shadow[ch], cur, len);
             /* the first sample word at 0, 1/4, 1/2 and 3/4 of the span */
