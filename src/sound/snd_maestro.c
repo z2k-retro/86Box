@@ -57,6 +57,8 @@
 
 #include "snd_maestro_core.h"
 
+#define SPK_HOLD 1024 /* PC speaker hold filter delay, samples */
+
 #define MST_VENDOR   0x125d
 #define MST_DEVICE   0x1978
 #define MST_REVISION 0x10 /* as read from a real MX400 */
@@ -79,7 +81,9 @@ typedef struct maestro_t {
     uint16_t io_mapped;
 
     pc_timer_t block_timer;
-    double     spk_x[2], spk_y[2]; /* PC speaker DC blocker state */
+    double     spk_line[2][SPK_HOLD]; /* PC speaker hold filter: delay line */
+    double     spk_last[2], spk_base[2];
+    int        spk_pos[2], spk_run[2];
     pc_timer_t bob_timer;
     uint64_t   block_latch;
     uint64_t   bob_period;
@@ -479,20 +483,38 @@ maestro_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     dev->pos = 0;
 }
 
-/* PC speaker: a one-pole high-pass (about 4 Hz) so that a speaker left
-   with its data line on (ES197X writes 02h to port 61h when DirectSound
-   opens) holds no constant level, as an AC-coupled speaker would not.
-   86Box otherwise outputs the level until something clears the bit, and
-   every pause, resume or exit then pops. */
+/* PC speaker: remove levels that are only held, not sounded.  ES197X
+   writes 02h to port 61h when DirectSound opens, and 86Box then outputs
+   a constant level until something clears the bit; the step into and out
+   of that level pops (dxdiag, pause, exit), and a high-pass filter only
+   removes the level, not the step.  So the speaker is delayed by
+   SPK_HOLD samples (about 21 ms), and once the input has not changed for
+   that long, the held level becomes the new zero: every sample of it
+   still in the delay line then comes out as zero, so the step never
+   reaches the output.  Beeps and digitized speaker sound change level
+   far more often and pass unchanged (tones below about 23 Hz would be
+   flattened). */
 static void
 maestro_filter_pc_speaker(int channel, double *buffer, void *priv)
 {
     maestro_t *dev = (maestro_t *) priv;
     double     x   = *buffer;
-    double     y   = x - dev->spk_x[channel] + 0.9995 * dev->spk_y[channel];
-    dev->spk_x[channel] = x;
-    dev->spk_y[channel] = y;
-    *buffer             = y;
+    int        i   = dev->spk_pos[channel];
+    double     out = dev->spk_line[channel][i];
+
+    dev->spk_line[channel][i] = x;
+    dev->spk_pos[channel]     = (i + 1) % SPK_HOLD;
+    if (x == dev->spk_last[channel]) {
+        if (dev->spk_run[channel] <= SPK_HOLD)
+            dev->spk_run[channel]++;
+    } else {
+        dev->spk_last[channel] = x;
+        dev->spk_run[channel]  = 1;
+    }
+    /* The line and the sample leaving it (one older) are all x. */
+    if (dev->spk_run[channel] > SPK_HOLD)
+        dev->spk_base[channel] = x;
+    *buffer = out - dev->spk_base[channel];
 }
 
 /* CD audio comes into the codec's analog CD input and is mixed there:
@@ -1020,7 +1042,7 @@ static const device_config_t maestro_config[] = {
     },
     {
         .name           = "spk_dcblock",
-        .description    = "Block the PC speaker's DC offset (pops)",
+        .description    = "Suppress PC speaker pops",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 1,
