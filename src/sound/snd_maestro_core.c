@@ -969,7 +969,7 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
     static uint8_t *shadow[MST_NR_APUS];
     static uint32_t sh_addr[MST_NR_APUS], sh_len[MST_NR_APUS];
     uint8_t         cur[16384];
-    char            buf[160];
+    char            buf[200];
 
     if (!c->host.mem_read)
         return;
@@ -1045,8 +1045,14 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
                     run = 0;
             }
             memcpy(shadow[ch], cur, len);
-            snprintf(buf, sizeof buf, "BW %d pos %u from %u to %u n %u z %u zrun %u at %u len %u",
-                     ch, pos * fsz, wlo, whi, n, z, best, bstart, len);
+            /* the first sample word at 0, 1/4, 1/2 and 3/4 of the span */
+            uint16_t sv[4];
+            for (int q = 0; q < 4; q++) {
+                uint32_t o = (wlo + ((span * q / 4) & ~(fsz - 1))) % len;
+                sv[q] = cur[o] | (cur[(o + 1) % len] << 8);
+            }
+            snprintf(buf, sizeof buf, "BW %d pos %u from %u to %u n %u z %u zrun %u at %u len %u v %04x %04x %04x %04x",
+                     ch, pos * fsz, wlo, whi, n, z, best, bstart, len, sv[0], sv[1], sv[2], sv[3]);
             emit(priv, buf);
         }
     }
