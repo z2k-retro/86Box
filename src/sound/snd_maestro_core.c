@@ -141,9 +141,15 @@ typedef struct apu_rt_t {
     float    atfp_acc;   /* samples towards the next amplitude ramp step */
     float    dly[8];     /* bus readers: fixed pipeline latency */
     int      dly_pos;
-    uint32_t line_addr;  /* guest address of the cached line */
+    uint32_t line_addr;  /* guest address of the first cached line */
     int      line_valid;
-    uint8_t  line[CACHE_LINE];
+    uint8_t  line[2][CACHE_LINE]; /* the line being read and the next */
+    uint8_t  prev[CACHE_LINE];    /* the line before: interpolation still
+                                     reads its last sample */
+    int      prev_valid;
+    uint32_t wrap_addr;  /* the loop's first two lines, fetched ahead of the wrap */
+    int      wrap_valid;
+    uint8_t  wrap[2][CACHE_LINE];
 } apu_rt_t;
 
 struct mst_chip_t {
@@ -308,6 +314,7 @@ apu_stop_all(mst_chip_t *c)
     for (int i = 0; i < MST_NR_APUS; i++) {
         c->rt[i].running    = 0;
         c->rt[i].line_valid = 0;
+        c->rt[i].wrap_valid = 0;
         memset(c->rt[i].dly, 0, sizeof(c->rt[i].dly));
         c->rt[i].dly_pos = 0;
     }
@@ -393,12 +400,15 @@ apu_write(mst_chip_t *c, int ch, int reg, uint16_t val)
         if (nm != om) {
             c->rt[ch].frac       = 0;
             c->rt[ch].line_valid = 0;
+            c->rt[ch].wrap_valid = 0;
             c->rt[ch].running    = (nm != APU_OFF);
         }
         if (((val >> 10) & 3) == ATFP_WAIT)
             atfp_start(c, ch);
-    } else if (reg == 4 || reg == 5)
+    } else if (reg == 4 || reg == 5) {
         c->rt[ch].line_valid = 0;
+        c->rt[ch].wrap_valid = 0;
+    }
 }
 
 /* WaveCache: wave processor word address (24 bits) to guest byte address.
@@ -430,36 +440,74 @@ wc_map(const mst_chip_t *c, uint32_t wa)
     }
 }
 
+/* Sample data comes through a two-line cache per channel: the line being
+   read and the one after it, fetched as soon as reading enters the line
+   before, and near the end of a loop the loop's first two lines as well.
+   The chip reads ahead the same way. Windows' wave/DirectSound path
+   refills its ring right up to the play position it reads, and between
+   blocks that position runs up to a block (about 29 samples at 44.1 kHz)
+   past the last sample the APU has rendered. With one line cached, a
+   refill that reached past it before the APU did spliced samples from a
+   lap later into the stream (clicks at the 64 ms refills, Monster
+   splash-screen music, Dec 2026). Two 64-byte lines always cover a block.
+   The line before is kept too: interpolating reads the next sample before
+   the current one, and without it the cache went back and forth at every
+   line boundary, refetching both lines from memory each time. */
+static void
+fetch_line(mst_chip_t *c, uint32_t addr, uint8_t *dst)
+{
+    if (c->host.mem_read)
+        c->host.mem_read(c->host.priv, addr, dst, CACHE_LINE);
+    else
+        memset(dst, 0, CACHE_LINE);
+}
+
 static uint8_t
 fetch_byte(mst_chip_t *c, int ch, uint32_t addr)
 {
     apu_rt_t *rt   = &c->rt[ch];
     uint32_t  line = addr & ~(uint32_t) (CACHE_LINE - 1);
 
-    if (!rt->line_valid || rt->line_addr != line) {
-        if (c->host.mem_read)
-            c->host.mem_read(c->host.priv, line, rt->line, CACHE_LINE);
-        else
-            memset(rt->line, 0, CACHE_LINE);
+    if (rt->line_valid && line == rt->line_addr)
+        return rt->line[0][addr & (CACHE_LINE - 1)];
+    if (rt->line_valid && rt->prev_valid && line == rt->line_addr - CACHE_LINE)
+        return rt->prev[addr & (CACHE_LINE - 1)];
+    if (rt->wrap_valid && (line == rt->wrap_addr || line == rt->wrap_addr + CACHE_LINE)) {
+        /* reading wrapped to the loop start fetched beforehand */
+        memcpy(rt->line, rt->wrap, sizeof(rt->line));
+        rt->line_addr  = rt->wrap_addr;
+        rt->line_valid = 1;
+        rt->wrap_valid = 0;
+        rt->prev_valid = 0;
+        if (line == rt->line_addr)
+            return rt->line[0][addr & (CACHE_LINE - 1)];
+    }
+    if (rt->line_valid && line == rt->line_addr + CACHE_LINE) {
+        memcpy(rt->prev, rt->line[0], CACHE_LINE);
+        memcpy(rt->line[0], rt->line[1], CACHE_LINE);
+        rt->line_addr  = line;
+        rt->prev_valid = 1;
+    } else {
+        fetch_line(c, line, rt->line[0]);
         rt->line_addr  = line;
         rt->line_valid = 1;
+        rt->prev_valid = 0;
     }
-    return rt->line[addr & (CACHE_LINE - 1)];
+    fetch_line(c, line + CACHE_LINE, rt->line[1]);
+    return rt->line[0][addr & (CACHE_LINE - 1)];
 }
 
 /* One sample of channel ch at wave address wa (APU address units), as a
    float in -1..1. */
-static float
-fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
+static int
+sample_addr(mst_chip_t *c, int mode, uint32_t wa, int sub, uint32_t *addr)
 {
-    uint16_t wcc   = c->wc[(ch << 3) & (WC_REGS - 1)];
-    int      right = (wa >> 23) & 1;
-    uint32_t addr;
+    int right = (wa >> 23) & 1;
 
     switch (mode) {
         case APU_16BIT_LINEAR:
-            addr = wc_map(c, wa & 0x7fffff);
-            break;
+            *addr = wc_map(c, wa & 0x7fffff);
+            return 1;
         case APU_16BIT_STEREO: {
             /* addresses count frames; the WaveCache doubles them, after
                which bit 22 is the system-memory bit and bit 23 marks the
@@ -467,19 +515,29 @@ fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
                shifts its word address right by one: Linux es1968) */
             uint32_t eff = (wa << 1) & 0xffffff;
             right        = (eff >> 23) & 1;
-            addr         = wc_map(c, eff & 0x7fffff) + (right ? 2 : 0);
-            break;
+            *addr        = wc_map(c, eff & 0x7fffff) + (right ? 2 : 0);
+            return 1;
         }
         case APU_8BIT_LINEAR:
             /* addresses count words, two samples each */
-            addr = wc_map(c, wa & 0x7fffff) + (sub & 1);
-            break;
+            *addr = wc_map(c, wa & 0x7fffff) + (sub & 1);
+            return 1;
         case APU_8BIT_STEREO:
-            addr = wc_map(c, wa & 0x7fffff) + right;
-            break;
+            *addr = wc_map(c, wa & 0x7fffff) + right;
+            return 1;
         default:
-            return 0.0f;
+            return 0;
     }
+}
+
+static float
+fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
+{
+    uint16_t wcc = c->wc[(ch << 3) & (WC_REGS - 1)];
+    uint32_t addr;
+
+    if (!sample_addr(c, mode, wa, sub, &addr))
+        return 0.0f;
 
     if (mode == APU_8BIT_LINEAR || mode == APU_8BIT_STEREO) {
         uint8_t b = fetch_byte(c, ch, addr);
@@ -490,6 +548,32 @@ fetch_sample(mst_chip_t *c, int ch, int mode, uint32_t wa, int sub)
         uint16_t w = fetch_byte(c, ch, addr) | (fetch_byte(c, ch, addr + 1) << 8);
         return (float) (int16_t) w / 32768.0f;
     }
+}
+
+/* Near the end of a loop, fetch the loop's first two lines so that a
+   refill reaching across the wrap cannot overtake the APU either. */
+#define WRAP_AHEAD 48
+
+static void
+prefetch_wrap(mst_chip_t *c, int ch, int mode, uint32_t a)
+{
+    apu_rt_t *rt   = &c->rt[ch];
+    uint16_t  end  = c->apu[ch][6], loop = c->apu[ch][7];
+    uint32_t  addr, line;
+
+    if (!loop || ((end - (a & 0xffff)) & 0xffff) > WRAP_AHEAD)
+        return;
+    uint32_t off0  = ((a & 0xffff) - ((end - loop) & 0xffff)) & 0xffff;
+    uint32_t start = ((a & ~(uint32_t) 0xffffff) | ((a - off0) & 0xffffff));
+    if (!sample_addr(c, mode, start, 0, &addr))
+        return;
+    line = addr & ~(uint32_t) (CACHE_LINE - 1);
+    if (rt->wrap_valid && rt->wrap_addr == line)
+        return;
+    fetch_line(c, line, rt->wrap[0]);
+    fetch_line(c, line + CACHE_LINE, rt->wrap[1]);
+    rt->wrap_addr  = line;
+    rt->wrap_valid = 1;
 }
 
 /* Gain from the channel's "amplitude now" (register 9 bits 15-8) and the
@@ -838,6 +922,7 @@ apu_sample(mst_chip_t *c, int ch, const float *prev)
     }
     rt->frac &= 0xffff;
     apu_set_addr(c, ch, a);
+    prefetch_wrap(c, ch, mode, a);
 
     return s0 + (s1 - s0) * f;
 }
@@ -1408,9 +1493,16 @@ io_write16(mst_chip_t *c, uint32_t a, uint16_t v)
             c->wc_index = v & 0x1ff;
             return;
         case IO_WC_DATA:
-            c->wc[c->wc_index & (WC_REGS - 1)] = v;
-            for (int i = 0; i < MST_NR_APUS; i++)
-                c->rt[i].line_valid = 0;
+            /* ES197X rewrites the WaveCache bases on every interrupt with
+               the same values; dropping the APU caches then would lose the
+               read-ahead the chip keeps. Only a change moves the data. */
+            if (c->wc[c->wc_index & (WC_REGS - 1)] != v) {
+                c->wc[c->wc_index & (WC_REGS - 1)] = v;
+                for (int i = 0; i < MST_NR_APUS; i++) {
+                    c->rt[i].line_valid = 0;
+                    c->rt[i].wrap_valid = 0;
+                }
+            }
             return;
         case IO_WC_CONTROL:
             c->wc_control = v;
