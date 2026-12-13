@@ -390,8 +390,30 @@ maestro_block(void *priv)
     maestro_in_update(dev);
     mst_run_block(dev->chip, dev->out);
     dev->frames += MST_BLOCK;
-    if (dev->tracef)
+    if (dev->tracef) {
+        /* output level diagnostics: mean and peak of each of the chip's
+           four outputs over about 2 s */
+        static double   sum[4], pk[4];
+        static uint32_t nfr;
+        for (int n = 0; n < MST_BLOCK; n++)
+            for (int k = 0; k < 4; k++) {
+                double v = dev->out[n * 4 + k];
+                sum[k] += v;
+                if (fabs(v) > pk[k])
+                    pk[k] = fabs(v);
+            }
+        nfr += MST_BLOCK;
+        if (nfr >= 96000) {
+            char b[200];
+            snprintf(b, sizeof b, "LVL mean %+.4f %+.4f %+.4f %+.4f peak %.4f %.4f %.4f %.4f rear_mix %d",
+                     sum[0] / nfr, sum[1] / nfr, sum[2] / nfr, sum[3] / nfr, pk[0], pk[1], pk[2], pk[3], dev->rear_mix);
+            tr_emit(dev, b);
+            memset(sum, 0, sizeof sum);
+            memset(pk, 0, sizeof pk);
+            nfr = 0;
+        }
         mst_watch_buffers(dev->chip, tr_emit, dev);
+    }
 
     if (dev->codec) {
         ac97_codec_getattn(dev->codec, 0x02, &ml, &mr);
@@ -439,6 +461,20 @@ maestro_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     maestro_update(dev);
     for (int c = 0; c < (int) len * 2; c++)
         buffer[c] += dev->buffer[c];
+    if (dev->tracef) {
+        static double   s0, s1;
+        static uint32_t n;
+        for (int c = 0; c < (int) len; c++)
+            s0 += dev->buffer[c * 2], s1 += dev->buffer[c * 2 + 1];
+        n += len;
+        if (n >= 96000) {
+            char b[120];
+            snprintf(b, sizeof b, "LVL out16 mean %+.1f %+.1f", s0 / n, s1 / n);
+            tr_emit(dev, b);
+            s0 = s1 = 0;
+            n       = 0;
+        }
+    }
     dev->pos = 0;
 }
 
