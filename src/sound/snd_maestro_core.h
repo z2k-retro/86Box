@@ -46,6 +46,10 @@ typedef struct mst_host_t {
        routes the ADC to the DSP (ring bus destination 34h bits 14:12 = 5)
        and the DSP runs. May be NULL (silence). */
     void (*adc)(void *priv, float *l, float *r, int n);
+    /* frames of the current block already elapsed (0 to MST_BLOCK), so that
+       positions and the sample counter read between blocks move on as on the
+       chip, not in whole blocks; may be NULL */
+    double (*subframes)(void *priv);
 } mst_host_t;
 
 typedef struct mst_chip_t mst_chip_t;

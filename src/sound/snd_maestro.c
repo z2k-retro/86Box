@@ -171,6 +171,19 @@ host_set_irq(void *priv, int level)
         pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
 }
 
+/* frames of the next block already elapsed since the last one ran */
+static double
+host_subframes(void *priv)
+{
+    const maestro_t *dev = (const maestro_t *) priv;
+    if (!dev->block_latch || !timer_is_on((pc_timer_t *) &dev->block_timer))
+        return 0.0;
+    uint64_t rem = timer_get_remaining_u64((pc_timer_t *) &dev->block_timer);
+    if (rem > dev->block_latch)
+        rem = dev->block_latch;
+    return (double) (dev->block_latch - rem) * MST_BLOCK / (double) dev->block_latch;
+}
+
 static void
 host_timer_arm(void *priv, double period_us)
 {
@@ -820,6 +833,7 @@ maestro_init(const device_t *info)
     host.codec_read  = host_codec_read;
     host.codec_write = host_codec_write;
     host.log         = host_log;
+    host.subframes   = host_subframes;
     host.adc         = host_codec_adc;
 
     timer_add(&dev->bob_timer, maestro_bob_timer, dev, 0);

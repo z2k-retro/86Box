@@ -1141,11 +1141,27 @@ idr_read(mst_chip_t *c, int idx)
     idx &= NR_IDRS - 1;
     if (idx == IDR_APU_DATA) {
         int p = c->idr[IDR_CRAM_PTR], ch = (p >> 4) & 0x3f;
-        /* register 4's low byte reads the fraction of the current
-           address while the channel plays (real card, dxdiag DirectSound:
-           4056h, 4174h, 20B2h... where 4000h/2000h was written) */
-        if ((p & 0xf) == 4 && c->rt[ch].running)
-            return (c->apu[ch][4] & 0xff00) | ((c->rt[ch].frac >> 8) & 0xff);
+        /* registers 4 and 5 read the current address as it stands between
+           blocks; register 4's low byte reads its fraction while the
+           channel plays (real card, dxdiag DirectSound: 4056h, 4174h,
+           20B2h... where 4000h/2000h was written) */
+        if (((p & 0xf) == 4 || (p & 0xf) == 5) && c->rt[ch].running) {
+            int      mode = (c->apu[ch][0] >> 4) & 0xf;
+            uint32_t a    = apu_addr(c, ch);
+            uint32_t fr   = c->rt[ch].frac & 0xffff;
+            if (c->host.subframes && mode >= APU_16BIT_LINEAR && mode <= APU_8BIT_STEREO
+                && (c->apu[ch][0] & APU_DMA_ENABLE)) {
+                double   sub = c->host.subframes(c->host.priv);
+                uint32_t st  = ((uint32_t) c->apu[ch][3] << 8) | (c->apu[ch][2] >> 8);
+                uint64_t f   = (uint64_t) fr + (uint64_t) (st * sub);
+                for (uint64_t k = f >> 16; k; k--)
+                    a = apu_next(c, ch, a);
+                fr = (uint32_t) (f & 0xffff);
+            }
+            if ((p & 0xf) == 5)
+                return a & 0xffff;
+            return ((a >> 8) & 0xff00) | ((fr >> 8) & 0xff);
+        }
         return c->apu[ch][p & 0xf];
     }
     return c->idr[idx];
@@ -1255,7 +1271,7 @@ io_read16(mst_chip_t *c, uint32_t a)
         case IO_WP_IRQ:
             return c->wp_irq;
         case IO_SAMPLE_COUNT:
-            return c->sample_count;
+            return (uint16_t) (c->sample_count + (c->host.subframes ? (int) c->host.subframes(c->host.priv) : 0));
         case IO_WC_INDEX:
             return c->wc_index;
         case IO_WC_DATA:
