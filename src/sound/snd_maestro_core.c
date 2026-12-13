@@ -982,14 +982,15 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
         }
         uint32_t loop  = c->apu[ch][7];
         uint32_t a     = apu_addr(c, ch);
-        uint32_t start = ((a & 0xff0000) | c->apu[ch][6]) - loop;
+        uint32_t off0  = ((a & 0xffff) - ((c->apu[ch][6] - loop) & 0xffff)) & 0xffff;
+        uint32_t start = (a - off0) & 0xffffff;
         uint32_t fsz   = (mode == APU_16BIT_STEREO) ? 4 : 2;
         uint32_t len   = loop * fsz;
         uint32_t base  = (mode == APU_16BIT_STEREO) ? wc_map(c, (start << 1) & 0x7fffff) : wc_map(c, start & 0x7fffff);
         if (!loop || len > sizeof(cur))
             continue;
         c->host.mem_read(c->host.priv, base, cur, len);
-        uint32_t pos = ((a & 0xffff) - (start & 0xffff)) & 0xffff;
+        uint32_t pos = off0;
         if (!shadow[ch])
             shadow[ch] = malloc(sizeof(cur));
         if (sh_len[ch] != len || sh_addr[ch] != base) {
@@ -1012,8 +1013,40 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
             }
         }
         if (n) {
+            /* changed region as written (it may wrap): the longest run of
+               all-zero frames in it, and where that run starts */
+            uint32_t wlo = lo, whi = hi;
+            if (lo == 0 && hi == (int32_t) len - 1) {
+                /* wrapped: find the unchanged gap and start after it */
+                uint32_t g = 0, gbest = 0, gend = 0;
+                for (uint32_t i = 0; i < len; i++) {
+                    if (cur[i] == shadow[ch][i]) {
+                        if (++g > gbest) gbest = g, gend = i;
+                    } else
+                        g = 0;
+                }
+                if (gbest) {
+                    wlo = (gend + 1) % len;
+                    whi = (gend + len - gbest) % len;
+                }
+            }
+            uint32_t span = ((whi - wlo + len) % len) + 1;
+            uint32_t run = 0, best = 0, bstart = 0, rstart = 0;
+            for (uint32_t k = 0; k + fsz <= span; k += fsz) {
+                uint32_t o = (wlo + k) % len, zf = 1;
+                for (uint32_t b = 0; b < fsz; b++)
+                    zf &= (cur[(o + b) % len] == 0);
+                if (zf) {
+                    if (!run)
+                        rstart = o;
+                    if (++run > best)
+                        best = run, bstart = rstart;
+                } else
+                    run = 0;
+            }
             memcpy(shadow[ch], cur, len);
-            snprintf(buf, sizeof buf, "BW %d pos %u lo %d hi %d n %u z %u len %u", ch, pos * fsz, lo, hi, n, z, len);
+            snprintf(buf, sizeof buf, "BW %d pos %u from %u to %u n %u z %u zrun %u at %u len %u",
+                     ch, pos * fsz, wlo, whi, n, z, best, bstart, len);
             emit(priv, buf);
         }
     }
