@@ -79,6 +79,7 @@ typedef struct maestro_t {
     uint16_t io_mapped;
 
     pc_timer_t block_timer;
+    double     spk_x[2], spk_y[2]; /* PC speaker DC blocker state */
     pc_timer_t bob_timer;
     uint64_t   block_latch;
     uint64_t   bob_period;
@@ -478,6 +479,22 @@ maestro_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     dev->pos = 0;
 }
 
+/* PC speaker: a one-pole high-pass (about 4 Hz) so that a speaker left
+   with its data line on (ES197X writes 02h to port 61h when DirectSound
+   opens) holds no constant level, as an AC-coupled speaker would not.
+   86Box otherwise outputs the level until something clears the bit, and
+   every pause, resume or exit then pops. */
+static void
+maestro_filter_pc_speaker(int channel, double *buffer, void *priv)
+{
+    maestro_t *dev = (maestro_t *) priv;
+    double     x   = *buffer;
+    double     y   = x - dev->spk_x[channel] + 0.9995 * dev->spk_y[channel];
+    dev->spk_x[channel] = x;
+    dev->spk_y[channel] = y;
+    *buffer             = y;
+}
+
 /* CD audio comes into the codec's analog CD input and is mixed there:
    the codec's CD (0x12) and master (0x02) volumes apply. */
 static void
@@ -844,6 +861,8 @@ maestro_init(const device_t *info)
 
     dev->model    = info->local;
     dev->rear_mix = device_get_config_int("rear_mix");
+    if (device_get_config_int("spk_dcblock"))
+        sound_set_pc_speaker_filter(maestro_filter_pc_speaker, dev);
 
     if (device_get_config_int("log")) {
         char fn[1024];
@@ -998,6 +1017,16 @@ static const device_config_t maestro_config[] = {
         .spinner        = { 0 },
         .selection      = { { 0 } },
         .bios           = { { 0 } }
+    },
+    {
+        .name           = "spk_dcblock",
+        .description    = "Block the PC speaker's DC offset (pops)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } }
     },
     {
         .name           = "rear_mix",
