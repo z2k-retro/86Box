@@ -971,18 +971,21 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
     /* the guest buffer a channel's data is copied from (found once by
        searching guest memory for the first data written into a channel),
        watched the same way: 32 KB around the match */
-    static uint8_t  src_shadow[32768], src_cur[32768];
-    static uint32_t src_base, src_match;
-    static int      src_state; /* 0 = not searched, 1 = watching, 2 = not found */
+    static uint8_t  src_shadow[2][32768], src_cur[32768];
+    static uint32_t src_base[2], src_match[2];
+    static int      src_ch[2] = { -1, -1 }, src_n;
+    static uint8_t  searched[MST_NR_APUS];
     uint8_t         cur[16384];
     char            buf[200];
 
-    if (src_state == 1) {
-        c->host.mem_read(c->host.priv, src_base, src_cur, sizeof(src_cur));
+    for (int k = 0; k < 2; k++) {
+        if (src_ch[k] < 0)
+            continue;
+        c->host.mem_read(c->host.priv, src_base[k], src_cur, sizeof(src_cur));
         int32_t  lo = -1, hi = -1;
         uint32_t n = 0, z = 0;
         for (uint32_t i = 0; i < sizeof(src_cur); i++)
-            if (src_cur[i] != src_shadow[i]) {
+            if (src_cur[i] != src_shadow[k][i]) {
                 if (lo < 0)
                     lo = i;
                 hi = i;
@@ -990,15 +993,12 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
                 z += !src_cur[i];
             }
         if (n) {
-            memcpy(src_shadow, src_cur, sizeof(src_cur));
-            snprintf(buf, sizeof buf, "BS from %d to %d n %u z %u (offsets from %08x)",
-                     lo - (int32_t) (src_match - src_base), hi - (int32_t) (src_match - src_base), n, z, src_match);
+            memcpy(src_shadow[k], src_cur, sizeof(src_cur));
+            snprintf(buf, sizeof buf, "BS %d from %d to %d n %u z %u (offsets from %08x)", src_ch[k],
+                     lo - (int32_t) (src_match[k] - src_base[k]), hi - (int32_t) (src_match[k] - src_base[k]), n, z, src_match[k]);
             emit(priv, buf);
         }
     }
-
-    if (!c->host.mem_read)
-        return;
     for (int ch = 0; ch < MST_NR_APUS; ch++) {
         int mode = (c->apu[ch][0] >> 4) & 0xf;
         if (!c->rt[ch].running || (mode != APU_16BIT_LINEAR && (mode != APU_16BIT_STEREO || (ch & 1)))
@@ -1023,6 +1023,7 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
             memcpy(shadow[ch], cur, len);
             sh_len[ch]  = len;
             sh_addr[ch] = base;
+            searched[ch] = 0;
             snprintf(buf, sizeof buf, "BW %d new base %08x len %u pos %u", ch, base, len, pos * fsz);
             emit(priv, buf);
             continue;
@@ -1070,30 +1071,35 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
                 } else
                     run = 0;
             }
-            if (src_state == 0 && n >= 2048 && wlo + 64 <= len) {
+            if (!searched[ch] && n >= 2048 && wlo + 64 <= len) {
                 int nz = 0;
                 for (int i = 0; i < 64; i++)
                     nz += cur[wlo + i] != 0;
                 if (nz >= 48) {
                     static uint8_t blk[65536];
-                    src_state = 2;
-                    for (uint32_t a = 0; a < 0x10000000u && src_state == 2; a += 65536 - 64) {
+                    uint32_t       found = 0;
+                    int            ok    = 0;
+                    searched[ch]         = 1;
+                    for (uint32_t a = 0; a < 0x10000000u && !ok; a += 65536 - 64) {
                         c->host.mem_read(c->host.priv, a, blk, sizeof(blk));
                         for (uint32_t i = 0; i + 64 <= sizeof(blk); i += 4) {
                             uint32_t m = a + i;
                             if (m >= base && m < base + len)
                                 continue;
                             if (!memcmp(blk + i, cur + wlo, 64)) {
-                                src_match = m;
-                                src_base  = (m > 16384) ? m - 16384 : 0;
-                                src_state = 1;
+                                found = m;
+                                ok    = 1;
                                 break;
                             }
                         }
                     }
-                    if (src_state == 1) {
-                        c->host.mem_read(c->host.priv, src_base, src_shadow, sizeof(src_shadow));
-                        snprintf(buf, sizeof buf, "BS source of ch %d offset %u found at %08x", ch, wlo, src_match);
+                    if (ok) {
+                        int k = src_n++ & 1;
+                        src_ch[k]    = ch;
+                        src_match[k] = found;
+                        src_base[k]  = (found > 16384) ? found - 16384 : 0;
+                        c->host.mem_read(c->host.priv, src_base[k], src_shadow[k], sizeof(src_shadow[k]));
+                        snprintf(buf, sizeof buf, "BS source of ch %d offset %u found at %08x", ch, wlo, found);
                     } else
                         snprintf(buf, sizeof buf, "BS source of ch %d not found", ch);
                     emit(priv, buf);
