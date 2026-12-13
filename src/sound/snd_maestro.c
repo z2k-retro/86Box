@@ -825,7 +825,10 @@ maestro_init(const device_t *info)
     timer_add(&dev->bob_timer, maestro_bob_timer, dev, 0);
 
     dev->chip = mst_create(&host);
-    mst_set_dsp_mode(dev->chip, device_get_config_int("dsp_ack"));
+    /* "Off" (0) was a debugging setting; Windows does not boot without a
+       DSP that answers, so an old configuration with it gets the stand-in */
+    int dsp_mode = device_get_config_int("dsp_ack");
+    mst_set_dsp_mode(dev->chip, dsp_mode ? dsp_mode : 1);
 
     maestro_pci_init_regs(dev);
     pci_add_card(PCI_ADD_NORMAL, maestro_pci_read, maestro_pci_write, dev, &dev->pci_slot);
@@ -907,7 +910,6 @@ static const device_config_t maestro_config[] = {
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "Off",                                  .value = 0 },
             { .description = "High-level stand-in (fallback)",       .value = 1 },
             { .description = "Emulated (runs the driver's programs)", .value = 2 },
             { .description = ""                                           }
