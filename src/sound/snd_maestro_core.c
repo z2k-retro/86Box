@@ -1024,7 +1024,8 @@ mst_watch_buffers(mst_chip_t *c, void (*emit)(void *priv, const char *line), voi
             sh_len[ch]  = len;
             sh_addr[ch] = base;
             searched[ch] = 0;
-            snprintf(buf, sizeof buf, "BW %d new base %08x len %u pos %u", ch, base, len, pos * fsz);
+            snprintf(buf, sizeof buf, "BW %d new base %08x len %u pos %u v %02x%02x %02x%02x %02x%02x %02x%02x", ch, base, len, pos * fsz,
+                     cur[1], cur[0], cur[3], cur[2], cur[len / 2 + 1], cur[len / 2], cur[len - 1], cur[len - 2]);
             emit(priv, buf);
             continue;
         }
