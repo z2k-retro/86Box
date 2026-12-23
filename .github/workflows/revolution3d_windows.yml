@@ -1,0 +1,51 @@
+name: Number Nine Revolution 3D build (Windows)
+
+# Test builds of the revolution3d branch (Number Nine Revolution 3D / Ticket
+# to Ride): the regular preset, as a workflow artifact.
+
+on:
+  push:
+    branches:
+      - revolution3d
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: "Windows x64, Release"
+    runs-on: windows-2022
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Prepare MSYS2 environment
+        uses: ./.github/actions/setup-msys2
+        with:
+          msystem: UCRT64
+
+      - name: Configure CMake
+        run: >-
+          cmake -S . -B build --preset regular
+          -D NEW_DYNAREC=ON
+          -D QT=ON
+          -D USE_QT6=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Generate package
+        run: cmake --install build
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: '86Box-Revolution3D-Windows-64-gha${{ github.run_number }}'
+          path: build/artifacts/**
