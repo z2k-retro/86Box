@@ -1,0 +1,2176 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          Number Nine Revolution 3D: "Ticket to Ride" (I-128 Series 3,
+ *          PCI 105D:493D) with an IBM RGB524 RAMDAC and 8 MB of WRAM.
+ *
+ *          Implemented: PCI configuration, the relocatable register
+ *          blocks, both linear memory windows, the XY window, the VGA
+ *          core, the native CRT controller, the 2D drawing engine (BITBLT,
+ *          LINE, ELINE, PLINE, host transfers), the display list processor
+ *          (register, XY and text formats) and interrupts.
+ *          Not implemented yet: LINE_3D, TRIAN_3D, texture commands, bus
+ *          master DMA, YUV conversion in the memory windows.
+ *
+ *          Register layout: "I-128 Series 3 Technical Reference Manual"
+ *          (Number Nine, 1997).
+ *
+ *          Measured on a real 8 MB PCI board (chip revision 1):
+ *            - power-on register values, PCI configuration, SSWTCH
+ *              reading back in both halves;
+ *            - register blocks are off until CONFIG1 enables them;
+ *            - the RAMDAC reference is 25.175 MHz;
+ *            - CRT_LCNT counts from 1, starting at vertical blank;
+ *            - a BITBLT running right to left takes its corner as a byte
+ *              address: pixels end at byte x * bpp, not x * bpp + bpp - 1
+ *              (measured at 32 bpp);
+ *            - the rows of a packed stipple follow each other, padded to
+ *              32 bits, whatever DE_SPTCH says; the bits run from bit 0 up
+ *              and start at XY0 taken in pixels of the destination size;
+ *            - plain copies ignore SSIZE;
+ *            - LINE steps on an exact tie only when drawing to the right;
+ *            - colour keys 4-7 draw when source != key, dest != key,
+ *              source == key and dest == key;
+ *            - XY4 (Y zoom) had no effect on a plain copy;
+ *            - FLOW.CLP is set after any clipped command.
+ *
+ * Authors: Z2k Retro and contributors.
+ *
+ *          Copyright 2026 Z2k Retro.
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#define HAVE_STDARG_H
+#include <86box/86box.h>
+#include "cpu.h"
+#include <86box/device.h>
+#include <86box/i2c.h>
+#include <86box/io.h>
+#include <86box/mem.h>
+#include <86box/pci.h>
+#include <86box/plat_fallthrough.h>
+#include <86box/plat_unused.h>
+#include <86box/rom.h>
+#include <86box/timer.h>
+#include <86box/video.h>
+#include <86box/vid_ddc.h>
+#include <86box/vid_svga.h>
+#include <86box/vid_svga_render.h>
+
+#define ROM_REVOLUTION3D "roms/video/number9/revolution3d_30303.bin"
+
+#define VRAM_SIZE        (8 << 20)
+
+/* I/O block (BAR5). */
+#define IO_RBASE_G       0x00
+#define IO_RBASE_W       0x04
+#define IO_RBASE_D       0x08
+#define IO_RBASE_C       0x0c
+#define IO_RBASE_I       0x10
+#define IO_RBASE_E       0x14
+#define IO_ID            0x18
+#define IO_CONFIG1       0x1c
+#define IO_CONFIG2       0x20
+#define IO_SGRAM         0x24
+#define IO_SSWTCH        0x28
+#define IO_DDC           0x2c
+#define IO_VGA_CTRL      0x30
+#define IO_MW1           0x40
+#define IO_BIOS1         0x68
+#define IO_DAC           0x80
+
+#define CFG1_EG          0x00000100
+#define CFG1_EW          0x00000200
+#define CFG1_ED          0x00000400
+#define CFG1_EI          0x00001000
+#define CFG1_EE          0x00002000
+#define CFG1_EW0         0x00010000
+#define CFG1_EW1         0x00020000
+#define CFG1_EXA         0x00100000
+
+#define VGA_MEM_MUX      0x01
+#define VGA_EN           0x02
+#define VGA_VID_MUX      0x04
+#define VGA_MEM_EN       0x08
+#define VGA_VDE          0x80
+
+/* Global block, dword numbers. */
+#define G_INT_VCNT       (0x20 >> 2)
+#define G_INT_HCNT       (0x24 >> 2)
+#define G_DB_ADR         (0x28 >> 2)
+#define G_DB_PTCH        (0x2c >> 2)
+#define G_CRT_HAC        (0x30 >> 2)
+#define G_CRT_HBL        (0x34 >> 2)
+#define G_CRT_VAC        (0x40 >> 2)
+#define G_CRT_VBL        (0x44 >> 2)
+#define G_CRT_LCNT       (0x50 >> 2)
+#define G_CRT_ZOOM       (0x54 >> 2)
+#define G_CRT_1CON       (0x58 >> 2)
+#define G_CRT_2CON       (0x5c >> 2)
+
+/* Memory window registers, dword numbers within one window. */
+#define MW_CTRL          0
+#define MW_AD            1
+#define MW_SZ            2
+#define MW_ORG           4
+#define MW_ORG_B         5
+#define MW_MASK          9
+#define MW_REGS          10
+
+/* Drawing engine, dword numbers. */
+#define DE_INTP          (0x000 >> 2)
+#define DE_INTM          (0x004 >> 2)
+#define DE_FLOW          (0x008 >> 2)
+#define DE_BUSY          (0x00c >> 2)
+#define DE_XYW_AD        (0x010 >> 2)
+#define DE_BUF_CTRL      (0x020 >> 2)
+#define DE_SORG          (0x028 >> 2)
+#define DE_DORG          (0x02c >> 2)
+#define DE_SPTCH         (0x040 >> 2)
+#define DE_DPTCH         (0x044 >> 2)
+#define DE_CMD           (0x048 >> 2)
+#define DE_CMD_OPC       (0x050 >> 2)
+#define DE_CMD_ROP       (0x054 >> 2)
+#define DE_CMD_STYLE     (0x058 >> 2)
+#define DE_CMD_PATRN     (0x05c >> 2)
+#define DE_CMD_CLP       (0x060 >> 2)
+#define DE_CMD_HDF       (0x064 >> 2)
+#define DE_FORE          (0x068 >> 2)
+#define DE_BACK          (0x06c >> 2)
+#define DE_MASK          (0x070 >> 2)
+#define DE_KEY           (0x074 >> 2)
+#define DE_LPAT          (0x078 >> 2)
+#define DE_PCTRL         (0x07c >> 2)
+#define DE_CLPTL         (0x080 >> 2)
+#define DE_CLPBR         (0x084 >> 2)
+#define DE_XY0           (0x088 >> 2)
+#define DE_XY1           (0x08c >> 2)
+#define DE_XY2           (0x090 >> 2)
+#define DE_XY3           (0x094 >> 2)
+#define DE_XY4           (0x098 >> 2)
+#define DE_DL_ADR        (0x0f8 >> 2)
+#define DE_DL_CNTRL      (0x0fc >> 2)
+#define DE_CMD_3D        (0x168 >> 2)
+#define DE_CP0           (0x178 >> 2)
+#define DE_3D_TRIG       (0x1dc >> 2)
+#define DE_REGS          (0x200 >> 2)
+
+#define OPC(cmd)         ((cmd) & 0xff)
+#define OPC_NOOP         0x00
+#define OPC_BITBLT       0x01
+#define OPC_LINE         0x02
+#define OPC_ELINE        0x03
+#define OPC_PLINE        0x05
+#define OPC_RXFER        0x06
+#define OPC_WXFER        0x07
+
+#define CMD_SOLID        0x00010000
+#define CMD_TRNSP        0x00020000
+#define CMD_STPLE        0x00080000 /* either stipple format */
+#define CMD_STPLE_8      0x00040000 /* padded to 8 bits instead of 32 */
+#define CMD_CLIP(cmd)    (((cmd) >> 21) & 3)
+#define CMD_CSTOP        0x00800000
+#define CMD_APAT(cmd)    (((cmd) >> 24) & 3)
+#define CMD_NLST         0x04000000
+#define CMD_PRST         0x08000000
+
+#define GINT_VB          0x01
+#define GINT_HB          0x02
+#define INT_DD           0x01
+#define INT_CL           0x02
+
+typedef struct t2r_t {
+    svga_t        svga;
+    rom_t         bios_rom;
+    mem_mapping_t reg_mapping;
+    mem_mapping_t mw_mapping[2];
+    mem_mapping_t xyw_mapping;
+
+    uint8_t       pci_slot;
+    uint8_t       irq_state;
+    uint8_t       pci_command;
+    uint8_t       int_line;
+    uint32_t      bar[6];
+    uint32_t      rom_bar;
+    uint16_t      io_base; /* where the I/O handler is now, 0 if nowhere */
+    int           vga_io;
+
+    uint32_t      rbase[5]; /* G, W, D, C, I */
+    uint32_t      rbase_e;
+    uint32_t      config1;
+    uint32_t      config2;
+    uint32_t      sgram;
+    uint32_t      sswtch;
+    uint32_t      ddc_ctrl;
+    uint32_t      vga_ctrl;
+    uint32_t      bios_regs[4];
+    uint32_t      dma[4];
+
+    uint32_t      global[0x100 >> 2];
+    uint32_t      mw[2][MW_REGS];
+    uint32_t      mwc_fcnt;
+    uint32_t      yuv_li;
+    uint32_t      mws_ctrl;
+    uint32_t      gintp;
+    uint32_t      gintm;
+    uint32_t      de[DE_REGS];
+
+    int           db_pending;
+    int           fields;
+
+    int           clipped;
+    int16_t       last_x;
+    int16_t       last_y;
+    int           lpat_pos;
+    int           lpat_scale;
+
+    /* Host transfer through the XY window. */
+    int           xfer;     /* 0, OPC_RXFER or OPC_WXFER */
+    int           xfer_x;   /* pixels done on this line */
+    int           xfer_y;
+    int           xfer_first;
+    int           xfer_bytes;
+    uint32_t      xfer_data;
+
+    /* Display list. */
+    uint32_t      dl_cur;
+    int           dl_running;
+
+    void         *i2c;
+    void         *ddc;
+} t2r_t;
+
+static video_timings_t timing_t2r_pci = { .type = VIDEO_PCI, .write_b = 2, .write_w = 2, .write_l = 1, .read_b = 20, .read_w = 20, .read_l = 21 };
+
+static void t2r_de_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask);
+
+#ifdef ENABLE_T2R_LOG
+int t2r_do_log = ENABLE_T2R_LOG;
+
+static void
+t2r_log(const char *fmt, ...)
+{
+    va_list ap;
+
+    if (t2r_do_log) {
+        va_start(ap, fmt);
+        pclog_ex(fmt, ap);
+        va_end(ap);
+    }
+}
+#else
+#    define t2r_log(fmt, ...)
+#endif
+
+static void
+t2r_update_irq(t2r_t *t2r)
+{
+    uint32_t pend = (t2r->gintp & t2r->gintm & (GINT_VB | GINT_HB)) |
+                    (t2r->de[DE_INTP] & t2r->de[DE_INTM] & (INT_DD | INT_CL));
+
+    if (pend && (t2r->gintm & 0x10000))
+        pci_set_irq(t2r->pci_slot, PCI_INTA, &t2r->irq_state);
+    else
+        pci_clear_irq(t2r->pci_slot, PCI_INTA, &t2r->irq_state);
+}
+
+/* ------------------------------------------------------------------ */
+/* Video memory                                                       */
+/* ------------------------------------------------------------------ */
+static __inline uint8_t
+t2r_vram_r8(const t2r_t *t2r, uint32_t addr)
+{
+    return t2r->svga.vram[addr & (VRAM_SIZE - 1)];
+}
+
+static __inline uint32_t
+t2r_vram_r32(const t2r_t *t2r, uint32_t addr)
+{
+    return AS_U32(t2r->svga.vram[addr & (VRAM_SIZE - 4)]);
+}
+
+static __inline uint32_t
+t2r_vram_rpix(const t2r_t *t2r, uint32_t addr, int bytes)
+{
+    uint32_t ret = 0;
+
+    for (int i = 0; i < bytes; i++)
+        ret |= (uint32_t) t2r_vram_r8(t2r, addr + i) << (i << 3);
+    return ret;
+}
+
+static __inline void
+t2r_vram_wpix(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
+{
+    svga_t *svga = &t2r->svga;
+
+    for (int i = 0; i < bytes; i++) {
+        uint32_t a = (addr + i) & (VRAM_SIZE - 1);
+
+        svga->vram[a]              = val >> (i << 3);
+        svga->changedvram[a >> 12] = svga->monitor->mon_changeframecount;
+    }
+}
+
+static uint32_t
+t2r_hdf(uint32_t val, int hdf)
+{
+    if (hdf & 1) {
+        val = ((val >> 1) & 0x55555555) | ((val & 0x55555555) << 1);
+        val = ((val >> 2) & 0x33333333) | ((val & 0x33333333) << 2);
+        val = ((val >> 4) & 0x0f0f0f0f) | ((val & 0x0f0f0f0f) << 4);
+    }
+    if (hdf & 2)
+        val = ((val >> 8) & 0x00ff00ff) | ((val & 0x00ff00ff) << 8);
+    if (hdf & 4)
+        val = (val >> 16) | (val << 16);
+    return val;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2D drawing engine                                                  */
+/* ------------------------------------------------------------------ */
+typedef struct t2r_draw_t {
+    uint32_t cmd;
+    uint32_t buf;
+    int      bytes;
+    uint32_t pmask; /* bits of one pixel */
+    uint32_t fore;
+    uint32_t back;
+    uint32_t mask;
+    uint32_t key;
+    int      clip;
+    int      rop;
+    int      x0;
+    int      y0;
+    int      x1;
+    int      y1;
+    uint32_t sorg;
+    uint32_t dorg;
+    uint32_t sptch;
+    uint32_t dptch;
+    int      sx_org;
+    int      sy_org;
+    int      dx_org;
+    int      dy_org;
+} t2r_draw_t;
+
+#define REG_X(v) ((int16_t) ((v) >> 16))
+#define REG_Y(v) ((int16_t) ((v) & 0xffff))
+
+static void
+t2r_draw_setup(const t2r_t *t2r, t2r_draw_t *d)
+{
+    static const uint8_t sizes[4] = { 1, 2, 4, 2 };
+    const uint32_t      *r        = t2r->de;
+
+    d->cmd   = r[DE_CMD];
+    d->buf   = r[DE_BUF_CTRL];
+    d->bytes = sizes[(d->buf >> 24) & 3];
+    d->pmask = (d->bytes == 4) ? 0xffffffff : ((1U << (d->bytes << 3)) - 1);
+    d->fore  = r[DE_FORE] & d->pmask;
+    d->back  = r[DE_BACK] & d->pmask;
+    d->mask  = r[DE_MASK] & d->pmask;
+    d->key   = r[DE_KEY] & d->pmask & 0xffffff;
+    d->clip  = CMD_CLIP(d->cmd);
+    d->rop   = (d->cmd >> 8) & 0xf;
+    d->x0    = REG_X(r[DE_CLPTL]);
+    d->y0    = REG_Y(r[DE_CLPTL]);
+    d->x1    = REG_X(r[DE_CLPBR]);
+    d->y1    = REG_Y(r[DE_CLPBR]);
+    d->sptch = r[DE_SPTCH] & 0xfff0;
+    d->dptch = r[DE_DPTCH] & 0xfff0;
+
+    d->sx_org = d->sy_org = d->dx_org = d->dy_org = 0;
+    if (d->buf & 0x8000) {
+        d->sorg = d->dorg = 0;
+        d->sx_org         = REG_X(r[DE_SORG]);
+        d->sy_org         = REG_Y(r[DE_SORG]);
+        d->dx_org         = REG_X(r[DE_DORG]);
+        d->dy_org         = REG_Y(r[DE_DORG]);
+    } else {
+        d->sorg = r[DE_SORG] & 0x01fffff0;
+        d->dorg = r[DE_DORG] & 0x01fffff0;
+    }
+}
+
+static __inline uint32_t
+t2r_rop(int rop, uint32_t s, uint32_t d)
+{
+    uint32_t r = 0;
+
+    if (rop & 1)
+        r |= ~s & ~d;
+    if (rop & 2)
+        r |= ~s & d;
+    if (rop & 4)
+        r |= s & ~d;
+    if (rop & 8)
+        r |= s & d;
+    return r;
+}
+
+/* One pixel at screen position x, y stored at addr. Returns 0 if the command
+   has to stop at the clip boundary. */
+static __inline int
+t2r_pixel(t2r_t *t2r, const t2r_draw_t *d, int x, int y, uint32_t addr, uint32_t src)
+{
+    uint32_t dst;
+    uint32_t res;
+
+    if (d->clip >= 2) {
+        int inside = (x >= d->x0) && (x <= d->x1) && (y >= d->y0) && (y <= d->y1);
+
+        if (inside == (d->clip == 3)) {
+            t2r->clipped = 1;
+            return !(d->cmd & CMD_CSTOP);
+        }
+    }
+
+    dst = t2r_vram_rpix(t2r, addr, d->bytes);
+    if (d->buf & 0x04) {
+        uint32_t cmp   = ((d->buf & 0x01) ? dst : src) & d->pmask & 0xffffff;
+        int      equal = (cmp == d->key);
+
+        if (equal != !!(d->buf & 0x02))
+            return 1;
+    }
+
+    res = t2r_rop(d->rop, src, dst);
+    res = (res & d->mask) | (dst & ~d->mask);
+    t2r_vram_wpix(t2r, addr, res, d->bytes);
+    return 1;
+}
+
+static __inline uint32_t
+t2r_dest(const t2r_draw_t *d, int x, int y)
+{
+    return d->dorg + ((y + d->dy_org) * (int) d->dptch) + ((x + d->dx_org) * d->bytes);
+}
+
+static void
+t2r_bitblt(t2r_t *t2r)
+{
+    t2r_draw_t d;
+    int        sx  = REG_X(t2r->de[DE_XY0]);
+    int        sy  = REG_Y(t2r->de[DE_XY0]);
+    int        dx  = REG_X(t2r->de[DE_XY1]);
+    int        dy  = REG_Y(t2r->de[DE_XY1]);
+    int        w   = t2r->de[DE_XY2] >> 16;
+    int        h   = t2r->de[DE_XY2] & 0xffff;
+    int        dir = t2r->de[DE_XY3] & 3;
+    int        apat;
+    int        xs;
+    int        ys;
+    int        adj;
+    uint32_t   sbit;
+    uint32_t   srow;
+
+    t2r_draw_setup(t2r, &d);
+
+    /* Packed (stipple) sources always run left to right, top to bottom. */
+    if (d.cmd & CMD_STPLE)
+        dir = 0;
+    apat = CMD_APAT(d.cmd);
+    apat = (apat == 1) ? 7 : ((apat == 2) ? 31 : 0);
+    xs   = (dir & 2) ? -1 : 1;
+    ys   = (dir & 1) ? -1 : 1;
+    adj  = (dir & 2) ? (d.bytes - 1) : 0;
+
+    /* Stipple rows follow each other without gaps, padded to 32 or 8 bits;
+       the source pitch only finds the first one. */
+    sbit = (d.sorg + ((sy + d.sy_org) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes)) << 3;
+    srow = (d.cmd & CMD_STPLE_8) ? ((w + 7) & ~7) : ((w + 31) & ~31);
+
+    /* Fast path: the plain fills that clear the screen and draw windows. */
+    if ((d.clip < 2) && !(d.buf & 0x04) && (d.mask == d.pmask) && !adj && ((d.cmd & CMD_SOLID) || !d.rop) &&
+        !(d.cmd & CMD_STPLE) && ((d.rop == 0x0) || (d.rop == 0xc) || (d.rop == 0xf))) {
+        svga_t  *svga = &t2r->svga;
+        uint32_t col  = t2r_rop(d.rop, d.fore, 0) & d.pmask;
+
+        for (int j = 0; j < h; j++) {
+            uint32_t a   = t2r_dest(&d, dx, dy + (j * ys)) & (VRAM_SIZE - 1);
+            uint32_t len = w * d.bytes;
+
+            if ((a + len) > VRAM_SIZE) {
+                for (int i = 0; i < w; i++)
+                    t2r_vram_wpix(t2r, a + (i * d.bytes), col, d.bytes);
+                continue;
+            }
+            if (d.bytes == 1)
+                memset(&svga->vram[a], col, len);
+            else if (d.bytes == 2) {
+                for (int i = 0; i < w; i++)
+                    AS_U16(svga->vram[a + (i << 1)]) = col;
+            } else {
+                for (int i = 0; i < w; i++)
+                    AS_U32(svga->vram[a + (i << 2)]) = col;
+            }
+            for (uint32_t p = a >> 12; len && (p <= ((a + len - 1) >> 12)); p++)
+                svga->changedvram[p] = svga->monitor->mon_changeframecount;
+        }
+        goto done;
+    }
+
+    for (int j = 0; j < h; j++) {
+        int      y     = dy + (j * ys);
+        uint32_t daddr = t2r_dest(&d, dx, y) - adj;
+        uint32_t saddr = d.sorg + ((sy + d.sy_org + (j * ys)) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes) - adj;
+
+        for (int i = 0; i < w; i++) {
+            int      x = dx + (i * xs);
+            uint32_t src;
+
+            if (d.cmd & CMD_STPLE) {
+                uint32_t bit;
+
+                if (apat)
+                    bit = ((d.sorg + ((y & apat) * d.sptch)) << 3) + (x & apat);
+                else
+                    bit = sbit + (j * srow) + i;
+                /* Transparency overrides solid. */
+                if (t2r_vram_r8(t2r, bit >> 3) & (1 << (bit & 7)))
+                    src = d.fore;
+                else if (d.cmd & CMD_TRNSP)
+                    continue;
+                else
+                    src = (d.cmd & CMD_SOLID) ? d.fore : d.back;
+            } else if (d.cmd & CMD_SOLID)
+                src = d.fore;
+            else if (apat)
+                src = t2r_vram_rpix(t2r, d.sorg + ((y & apat) * d.sptch) + ((x & apat) * d.bytes), d.bytes);
+            else
+                src = t2r_vram_rpix(t2r, saddr + (i * xs * d.bytes), d.bytes);
+
+            if (!t2r_pixel(t2r, &d, x, y, daddr + (i * xs * d.bytes), src))
+                goto done;
+        }
+    }
+
+done:
+    t2r->last_x = dx;
+    t2r->last_y = dy;
+}
+
+/* Next line pattern bit. */
+static int
+t2r_lpat_step(t2r_t *t2r)
+{
+    uint32_t pctrl = t2r->de[DE_PCTRL];
+    int      len   = (pctrl & 0x1f) ? (pctrl & 0x1f) : 32;
+    int      ret   = (t2r->de[DE_LPAT] >> (t2r->lpat_pos & 0x1f)) & 1;
+
+    if (++t2r->lpat_scale > ((pctrl >> 5) & 7)) {
+        t2r->lpat_scale = 0;
+        if (++t2r->lpat_pos >= len)
+            t2r->lpat_pos = 0;
+    }
+    return ret;
+}
+
+static void
+t2r_line(t2r_t *t2r, int opc)
+{
+    t2r_draw_t d;
+    int        x  = REG_X(t2r->de[DE_XY0]);
+    int        y  = REG_Y(t2r->de[DE_XY0]);
+    int        ex = REG_X(t2r->de[DE_XY1]);
+    int        ey = REG_Y(t2r->de[DE_XY1]);
+    int        dx;
+    int        dy;
+    int        sx;
+    int        sy;
+    int        major;
+    int        err;
+    int        inc_minor;
+    int        inc_major;
+    int        ymajor;
+    int        count;
+
+    t2r_draw_setup(t2r, &d);
+
+    if (opc == OPC_PLINE) {
+        x = t2r->last_x;
+        y = t2r->last_y;
+    }
+
+    dx     = abs(ex - x);
+    dy     = abs(ey - y);
+    sx     = (ex >= x) ? 1 : -1;
+    sy     = (ey >= y) ? 1 : -1;
+    ymajor = dy > dx;
+    major  = ymajor ? dy : dx;
+
+    if (opc == OPC_ELINE) {
+        err       = REG_X(t2r->de[DE_XY2]);
+        inc_major = REG_X(t2r->de[DE_XY3]);
+        inc_minor = REG_Y(t2r->de[DE_XY3]);
+    } else {
+        err       = -major;
+        inc_major = major << 1;
+        inc_minor = (ymajor ? dx : dy) << 1;
+    }
+
+    if (d.cmd & CMD_PRST) {
+        t2r->lpat_pos   = (t2r->de[DE_PCTRL] >> 8) & 0x1f;
+        t2r->lpat_scale = (t2r->de[DE_PCTRL] >> 13) & 7;
+    }
+
+    count = major + ((d.cmd & CMD_NLST) ? 0 : 1);
+    for (int i = 0; i < count; i++) {
+        uint32_t src  = d.fore;
+        int      draw = 1;
+
+        if (!(d.cmd & CMD_SOLID) && !t2r_lpat_step(t2r)) {
+            src  = d.back;
+            draw = !(d.cmd & CMD_TRNSP);
+        }
+        if (draw && !t2r_pixel(t2r, &d, x, y, t2r_dest(&d, x, y), src))
+            break;
+
+        err += inc_minor;
+        if ((err > 0) || (!err && (sx > 0))) {
+            err -= inc_major;
+            if (ymajor)
+                x += sx;
+            else
+                y += sy;
+        }
+        if (ymajor)
+            y += sy;
+        else
+            x += sx;
+    }
+
+    t2r->last_x = ex;
+    t2r->last_y = ey;
+}
+
+/* Host transfers: the XY window is a stream of dwords, each line starting
+   with a fresh one. */
+static void
+t2r_xfer_start(t2r_t *t2r, int opc)
+{
+    int w = t2r->de[DE_XY2] >> 16;
+    int h = t2r->de[DE_XY2] & 0xffff;
+
+    t2r->xfer       = (w && h) ? opc : 0;
+    t2r->xfer_x     = 0;
+    t2r->xfer_y     = 0;
+    t2r->xfer_first = 1;
+    t2r->xfer_bytes = 0;
+    t2r->xfer_data  = 0;
+}
+
+static void
+t2r_command_done(t2r_t *t2r)
+{
+    t2r->de[DE_INTP] |= INT_DD;
+    if (t2r->clipped)
+        t2r->de[DE_INTP] |= INT_CL;
+    t2r_update_irq(t2r);
+}
+
+static void
+t2r_xfer_next_line(t2r_t *t2r)
+{
+    t2r->xfer_x     = 0;
+    t2r->xfer_first = 1;
+    if (++t2r->xfer_y >= (int) (t2r->de[DE_XY2] & 0xffff)) {
+        t2r->xfer   = 0;
+        t2r->last_x = REG_X(t2r->de[DE_XY1]);
+        t2r->last_y = REG_Y(t2r->de[DE_XY1]);
+        t2r_command_done(t2r);
+    }
+}
+
+static void
+t2r_xfer_write(t2r_t *t2r, uint32_t val)
+{
+    t2r_draw_t d;
+    int        w   = t2r->de[DE_XY2] >> 16;
+    int        x   = REG_X(t2r->de[DE_XY1]) + t2r->xfer_x;
+    int        y   = REG_Y(t2r->de[DE_XY1]) + t2r->xfer_y;
+    int        off = t2r->xfer_first ? ((t2r->de[DE_XY0] >> 16) & 0x1f) : 0;
+    int        bits;
+
+    t2r_draw_setup(t2r, &d);
+    val             = t2r_hdf(val, (d.cmd >> 28) & 7);
+    t2r->xfer_first = 0;
+
+    if (d.cmd & CMD_STPLE) {
+        bits = 1;
+    } else {
+        bits = d.bytes << 3;
+        off  = (off & 3) << 3;
+    }
+
+    for (; (off + bits) <= 32; off += bits) {
+        uint32_t src;
+        int      draw = 1;
+
+        if (d.cmd & CMD_STPLE) {
+            if (val & (1U << off))
+                src = d.fore;
+            else {
+                src  = (d.cmd & CMD_SOLID) ? d.fore : d.back;
+                draw = !(d.cmd & CMD_TRNSP);
+            }
+        } else
+            src = (d.cmd & CMD_SOLID) ? d.fore : ((val >> off) & d.pmask);
+
+        if (draw)
+            t2r_pixel(t2r, &d, x, y, t2r_dest(&d, x, y), src);
+        x++;
+        if (++t2r->xfer_x >= w) {
+            t2r_xfer_next_line(t2r);
+            if (!t2r->xfer || !(d.cmd & CMD_STPLE) || !(d.cmd & CMD_STPLE_8))
+                return;
+            /* 8-bit padded stipples: the next line starts at the next byte. */
+            off             = ((off + 8) & ~7) - 1;
+            t2r->xfer_first = 0;
+            x               = REG_X(t2r->de[DE_XY1]);
+            y++;
+        }
+    }
+}
+
+static uint32_t
+t2r_xfer_read(t2r_t *t2r)
+{
+    t2r_draw_t d;
+    uint32_t   ret = 0;
+    int        w   = t2r->de[DE_XY2] >> 16;
+    int        off = t2r->xfer_first ? (((t2r->de[DE_XY0] >> 16) & 3) << 3) : 0;
+    int        bits;
+
+    t2r_draw_setup(t2r, &d);
+    t2r->xfer_first = 0;
+    bits            = d.bytes << 3;
+
+    for (; (off + bits) <= 32; off += bits) {
+        int      x = REG_X(t2r->de[DE_XY1]) + d.sx_org + t2r->xfer_x;
+        int      y = REG_Y(t2r->de[DE_XY1]) + d.sy_org + t2r->xfer_y;
+
+        ret |= t2r_vram_rpix(t2r, d.sorg + (y * (int) d.sptch) + (x * d.bytes), d.bytes) << off;
+        if (++t2r->xfer_x >= w) {
+            t2r_xfer_next_line(t2r);
+            break;
+        }
+    }
+    return t2r_hdf(ret, (d.cmd >> 28) & 7);
+}
+
+static void
+t2r_command(t2r_t *t2r)
+{
+    int opc = OPC(t2r->de[DE_CMD]);
+
+    t2r->clipped = 0;
+    t2r->xfer    = 0;
+
+    switch (opc) {
+        case OPC_NOOP:
+            break;
+        case OPC_BITBLT:
+            t2r_bitblt(t2r);
+            break;
+        case OPC_LINE:
+        case OPC_ELINE:
+        case OPC_PLINE:
+            t2r_line(t2r, opc);
+            break;
+        case OPC_RXFER:
+        case OPC_WXFER:
+            t2r_xfer_start(t2r, opc);
+            if (t2r->xfer)
+                return;
+            break;
+
+        default:
+            t2r_log("T2R: opcode %02X triggered through XY1\n", opc);
+            break;
+    }
+    t2r_command_done(t2r);
+}
+
+static void
+t2r_command_3d(t2r_t *t2r)
+{
+    /* LINE_3D (08h), TRIAN_3D (09h) and the texture commands: to come. */
+    t2r_log("T2R: 3D opcode %02X, 3D_CNTRL %08X TEX_CNTRL %08X\n", OPC(t2r->de[DE_CMD]), t2r->de[0x170 >> 2], t2r->de[0x174 >> 2]);
+    t2r->clipped = 0;
+    t2r_command_done(t2r);
+}
+
+/* ------------------------------------------------------------------ */
+/* Display list processor                                             */
+/* ------------------------------------------------------------------ */
+static void
+t2r_dl_text(t2r_t *t2r, uint32_t table, uint32_t dst)
+{
+    uint32_t lo = t2r_vram_r32(t2r, table & 0x01fffff8);
+    uint32_t hi = t2r_vram_r32(t2r, (table & 0x01fffff8) + 4);
+    int      x  = REG_X(dst) + (int8_t) (hi >> 24);
+    int      y  = REG_Y(dst) - (int8_t) (hi >> 16);
+
+    t2r_de_write(t2r, DE_SORG << 2, lo & 0x01ffffff, 0xffffffff);
+    t2r_de_write(t2r, DE_XY2 << 2, ((hi & 0xff00) << 8) | (hi & 0xff), 0xffffffff);
+    t2r_de_write(t2r, DE_XY3 << 2, lo >> 28, 0xffffffff);
+    t2r_de_write(t2r, DE_XY1 << 2, ((uint32_t) x << 16) | (y & 0xffff), 0xffffffff);
+}
+
+static void
+t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
+{
+    uint32_t end = ctrl & 0x01fffff0;
+    int      fmt = (ctrl >> 29) & 1;
+
+    /* Lists cannot nest, and a list cannot be longer than the memory. */
+    if (t2r->dl_running)
+        return;
+    t2r->dl_running = 1;
+
+    for (int n = 0; (t2r->dl_cur != end) && (n < (VRAM_SIZE >> 4)); n++) {
+        uint32_t iw[4];
+
+        for (int i = 0; i < 4; i++)
+            iw[i] = t2r_vram_r32(t2r, t2r->dl_cur + (i << 2));
+        t2r->dl_cur = (t2r->dl_cur + 16) & 0x01fffff0;
+
+        if (fmt) {
+            t2r_de_write(t2r, DE_XY0 << 2, iw[0], 0xffffffff);
+            t2r_de_write(t2r, DE_XY2 << 2, iw[1], 0xffffffff);
+            t2r_de_write(t2r, DE_XY3 << 2, iw[2], 0xffffffff);
+            t2r_de_write(t2r, DE_XY1 << 2, iw[3], 0xffffffff);
+        } else if (iw[0] & 0x02000000) {
+            t2r_dl_text(t2r, iw[0], iw[1]);
+            if (iw[0] & 0x08000000)
+                t2r_dl_text(t2r, iw[2], iw[3]);
+        } else if (iw[0] & 0x01000000) {
+            t2r_log("T2R: display list DMA %08X -> %08X\n", iw[1], iw[2]);
+        } else {
+            int count = (iw[0] >> 26) & 3;
+
+            if (!count)
+                count = 3;
+            for (int i = 0; i < count; i++)
+                t2r_de_write(t2r, ((iw[0] >> (i << 3)) & 0xfc) | ((iw[0] & (0x10000000 << i)) ? 0x100 : 0), iw[i + 1], 0xffffffff);
+        }
+    }
+    t2r->dl_running = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Register blocks                                                    */
+/* ------------------------------------------------------------------ */
+static uint32_t
+t2r_de_read(const t2r_t *t2r, uint32_t addr)
+{
+    int      reg = (addr & 0x1fc) >> 2;
+    uint32_t cmd = t2r->de[DE_CMD];
+
+    if (reg == (0x1f8 >> 2))
+        reg = DE_DL_ADR;
+    else if (reg == (0x1fc >> 2))
+        reg = DE_DL_CNTRL;
+
+    switch (reg) {
+        case DE_FLOW:
+            return (t2r->xfer ? 0x09 : 0x00) | (t2r->clipped ? 0x04 : 0x00);
+        case DE_BUSY:
+            return 0;
+        case DE_CMD_3D:
+            return cmd;
+        case DE_CMD_OPC:
+            return cmd & 0xff;
+        case DE_CMD_ROP:
+            return (cmd >> 8) & 0xff;
+        case DE_CMD_STYLE:
+            return (cmd >> 16) & 0x0f;
+        case DE_CMD_PATRN:
+            return (cmd >> 24) & 0x0f;
+        case DE_CMD_CLP:
+            return (cmd >> 21) & 0x07;
+        case DE_CMD_HDF:
+            return (cmd >> 28) & 0x07;
+        case DE_CP0 ... DE_CP0 + 4:
+            return t2r->de[reg - DE_CP0 + DE_XY0];
+        case DE_DL_CNTRL:
+            /* Only the status bits read back; bit 10 is "stopped". */
+            return 0x0001fc70;
+        case DE_3D_TRIG:
+            return 0;
+
+        default:
+            return t2r->de[reg];
+    }
+}
+
+static void
+t2r_recalcmapping(t2r_t *t2r);
+
+static void
+t2r_de_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    int      reg = (addr & 0x1fc) >> 2;
+    uint32_t cmd = t2r->de[DE_CMD];
+    uint32_t old;
+
+    if (reg == (0x1f8 >> 2))
+        reg = DE_DL_ADR;
+    else if (reg == (0x1fc >> 2))
+        reg = DE_DL_CNTRL;
+    else if (reg == DE_CMD_3D)
+        reg = DE_CMD;
+    else if ((reg >= DE_CP0) && (reg <= (DE_CP0 + 4)))
+        reg += DE_XY0 - DE_CP0;
+
+    old = t2r->de[reg];
+    switch (reg) {
+        case DE_FLOW:
+        case DE_BUSY:
+            return;
+        case DE_INTP:
+            /* The bits are cleared by writing ones to them. */
+            t2r->de[DE_INTP] &= ~(val & mask);
+            t2r_update_irq(t2r);
+            return;
+        case DE_CMD_OPC:
+            t2r->de[DE_CMD] = (cmd & ~(0x000000ff & mask)) | (val & mask & 0xff);
+            return;
+        case DE_CMD_ROP:
+            t2r->de[DE_CMD] = (cmd & ~(0x0000ff00 & (mask << 8))) | ((val & mask & 0xff) << 8);
+            return;
+        case DE_CMD_STYLE:
+            if (mask & 0xff)
+                t2r->de[DE_CMD] = (cmd & ~0x000f0000) | ((val & 0x0f) << 16);
+            return;
+        case DE_CMD_PATRN:
+            if (mask & 0xff)
+                t2r->de[DE_CMD] = (cmd & ~0x0f000000) | ((val & 0x0f) << 24);
+            return;
+        case DE_CMD_CLP:
+            if (mask & 0xff)
+                t2r->de[DE_CMD] = (cmd & ~0x00e00000) | ((val & 0x07) << 21);
+            return;
+        case DE_CMD_HDF:
+            if (mask & 0xff)
+                t2r->de[DE_CMD] = (cmd & ~0x70000000) | ((val & 0x07) << 28);
+            return;
+
+        default:
+            break;
+    }
+
+    t2r->de[reg] = (old & ~mask) | (val & mask);
+
+    switch (reg) {
+        case DE_INTM:
+            t2r_update_irq(t2r);
+            break;
+        case DE_XYW_AD:
+            t2r_recalcmapping(t2r);
+            break;
+        case DE_PCTRL:
+            t2r->lpat_pos   = (t2r->de[DE_PCTRL] >> 8) & 0x1f;
+            t2r->lpat_scale = (t2r->de[DE_PCTRL] >> 13) & 7;
+            break;
+        case DE_XY1:
+            if (mask & 0xff000000)
+                t2r_command(t2r);
+            break;
+        case DE_3D_TRIG:
+            if (mask & 0xff000000)
+                t2r_command_3d(t2r);
+            break;
+        case DE_DL_ADR:
+            if (mask & 0xff000000)
+                t2r->dl_cur = t2r->de[DE_DL_ADR] & 0x01fffff0;
+            break;
+        case DE_DL_CNTRL:
+            if ((mask & 0xff000000) && !(t2r->de[DE_DL_CNTRL] & 0x80000000))
+                t2r_dl_run(t2r, t2r->de[DE_DL_CNTRL]);
+            break;
+
+        default:
+            break;
+    }
+}
+
+/* RAMDAC registers: RS2-0 of the RGB524. */
+static uint8_t
+t2r_dac_read(t2r_t *t2r, int rs)
+{
+    return ibm_rgb528_ramdac_in(0x03c6 + ((rs + 2) & 3), !!(rs & 4), t2r->svga.ramdac, &t2r->svga);
+}
+
+static void
+t2r_dac_write(t2r_t *t2r, int rs, uint8_t val)
+{
+    ibm_rgb528_ramdac_out(0x03c6 + ((rs + 2) & 3), !!(rs & 4), val, t2r->svga.ramdac, &t2r->svga);
+}
+
+/* The native CRT controller drives the display when the VGA does not. */
+static __inline int
+t2r_native(const t2r_t *t2r)
+{
+    return !(t2r->vga_ctrl & VGA_VID_MUX);
+}
+
+static int
+t2r_native_on(const t2r_t *t2r)
+{
+    return t2r_native(t2r) && ((t2r->global[G_CRT_1CON] & 0x40) && (t2r->global[G_CRT_2CON] & 0x100));
+}
+
+static uint32_t
+t2r_global_read(t2r_t *t2r, uint32_t addr)
+{
+    int      reg = (addr & 0xfc) >> 2;
+    svga_t  *svga = &t2r->svga;
+    uint32_t ret;
+
+    if (reg < 8)
+        return t2r_dac_read(t2r, reg);
+    if ((reg >= (0x70 >> 2)) && (reg < (0xb0 >> 2)))
+        return t2r_dac_read(t2r, (reg - (0x70 >> 2)) & 7);
+
+    ret = t2r->global[reg];
+    switch (reg) {
+        case G_DB_ADR:
+            ret &= 0x01ffffff;
+            if (t2r->db_pending)
+                ret |= 0x80000000;
+            if (t2r_native_on(t2r) && (svga->vc < svga->dispend))
+                ret |= 0x20000000;
+            break;
+        case G_CRT_LCNT:
+            /* Counts from 1, the first line being the start of blank. */
+            if (!t2r_native_on(t2r))
+                return 0;
+            if (svga->vc >= svga->dispend)
+                ret = svga->vc - svga->dispend + 1;
+            else
+                ret = svga->vc + (svga->vtotal - svga->dispend) + 1;
+            break;
+
+        default:
+            break;
+    }
+    return ret;
+}
+
+static void
+t2r_global_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    int      reg = (addr & 0xfc) >> 2;
+    uint32_t old = t2r->global[reg];
+
+    if (reg < 8) {
+        if (mask & 0xff)
+            t2r_dac_write(t2r, reg, val);
+        return;
+    }
+    if ((reg >= (0x70 >> 2)) && (reg < (0xb0 >> 2))) {
+        if (mask & 0xff)
+            t2r_dac_write(t2r, (reg - (0x70 >> 2)) & 7, val);
+        return;
+    }
+    if (reg == G_CRT_LCNT)
+        return;
+
+    t2r->global[reg] = (old & ~mask) | (val & mask);
+    if (reg == G_DB_ADR) {
+        if (t2r_native_on(t2r))
+            t2r->db_pending = 1;
+        else
+            svga_recalctimings(&t2r->svga);
+    } else if ((reg >= G_DB_PTCH) && (reg <= G_CRT_2CON) && (old != t2r->global[reg]))
+        svga_recalctimings(&t2r->svga);
+}
+
+static uint32_t
+t2r_mw_read(const t2r_t *t2r, int win, int reg)
+{
+    if (reg == MW_CTRL)
+        return (t2r->mw[win][MW_CTRL] & ~0x100) | 0x100; /* not busy */
+    if (reg == MW_ORG_B)
+        reg = MW_ORG;
+    return t2r->mw[win][reg];
+}
+
+static void
+t2r_mw_write(t2r_t *t2r, int win, int reg, uint32_t val, uint32_t mask)
+{
+    if (reg == MW_ORG_B)
+        reg = MW_ORG;
+    t2r->mw[win][reg] = (t2r->mw[win][reg] & ~mask) | (val & mask);
+    if ((reg == MW_AD) || (reg == MW_SZ))
+        t2r_recalcmapping(t2r);
+    if ((reg == MW_CTRL) && (t2r->mw[win][MW_CTRL] & 0x00100000))
+        t2r_log("T2R: window %i colour space conversion %08X\n", win, t2r->mw[win][MW_CTRL]);
+}
+
+static uint32_t
+t2r_window_read(t2r_t *t2r, uint32_t addr)
+{
+    addr &= 0xfc;
+    if (addr < 0x28)
+        return t2r_mw_read(t2r, 0, addr >> 2);
+    if (addr < 0x50)
+        return t2r_mw_read(t2r, 1, (addr - 0x28) >> 2);
+    switch (addr) {
+        case 0x50:
+            return t2r->mwc_fcnt;
+        case 0x58:
+            return t2r->yuv_li;
+        case 0x5c:
+            return 0x029b02a1;
+        case 0x60:
+            return t2r->mws_ctrl;
+        default:
+            return 0;
+    }
+}
+
+static void
+t2r_window_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    addr &= 0xfc;
+    if (addr < 0x28)
+        t2r_mw_write(t2r, 0, addr >> 2, val, mask);
+    else if (addr < 0x50)
+        t2r_mw_write(t2r, 1, (addr - 0x28) >> 2, val, mask);
+    else if (addr == 0x50)
+        t2r->mwc_fcnt = (t2r->mwc_fcnt & ~mask) | (val & mask);
+    else if (addr == 0x58)
+        t2r->yuv_li = (t2r->yuv_li & ~mask) | (val & mask);
+    else if (addr == 0x60)
+        t2r->mws_ctrl = (t2r->mws_ctrl & ~mask) | (val & mask);
+}
+
+/* The configuration registers, in the I/O block and mirrored at RBASE_I. */
+static uint32_t
+t2r_config_read(t2r_t *t2r, int reg)
+{
+    uint32_t ret;
+
+    switch (reg) {
+        case IO_RBASE_G:
+        case IO_RBASE_W:
+        case IO_RBASE_D:
+        case IO_RBASE_C:
+        case IO_RBASE_I:
+            return t2r->rbase[reg >> 2];
+        case IO_RBASE_E:
+            return t2r->rbase_e | 0x02; /* 128 KB */
+        case IO_ID:
+            return 0x48408d41;
+        case IO_CONFIG1:
+            return t2r->config1;
+        case IO_CONFIG2:
+            return t2r->config2;
+        case IO_SGRAM:
+            return t2r->sgram;
+        case IO_SSWTCH:
+            return (t2r->sswtch & 0xff) * 0x00010001;
+        case IO_DDC:
+            ret = t2r->ddc_ctrl & 0x305;
+            if (i2c_gpio_get_sda(t2r->i2c))
+                ret |= 0x02;
+            if (i2c_gpio_get_scl(t2r->i2c))
+                ret |= 0x08;
+            return ret;
+        case IO_VGA_CTRL:
+            return t2r->vga_ctrl;
+        default:
+            return 0;
+    }
+}
+
+static void
+t2r_vga_update(t2r_t *t2r);
+
+static void
+t2r_config_write(t2r_t *t2r, int reg, uint32_t val, uint32_t mask)
+{
+#define MERGE(old) (((old) & ~mask) | (val & mask))
+    switch (reg) {
+        case IO_RBASE_G:
+        case IO_RBASE_W:
+        case IO_RBASE_D:
+        case IO_RBASE_C:
+        case IO_RBASE_I:
+            t2r->rbase[reg >> 2] = MERGE(t2r->rbase[reg >> 2]) & 0xffffff00;
+            t2r_recalcmapping(t2r);
+            break;
+        case IO_CONFIG1:
+            t2r->config1 = MERGE(t2r->config1) & 0x33133706;
+            if (t2r->config1 & 0x02) {
+                /* Soft reset of the drawing engine. */
+                t2r->xfer    = 0;
+                t2r->clipped = 0;
+            }
+            t2r_recalcmapping(t2r);
+            break;
+        case IO_CONFIG2:
+            /* The jumpers in bits 31-24 and 6-0 are read only. */
+            t2r->config2 = (t2r->config2 & 0xff00007f) | (MERGE(t2r->config2) & 0x00ffff80);
+            break;
+        case IO_SGRAM:
+            t2r->sgram = MERGE(t2r->sgram) & 0x7fffffff;
+            break;
+        case IO_SSWTCH:
+            t2r->sswtch = MERGE(t2r->sswtch) & 0xff;
+            break;
+        case IO_DDC:
+            t2r->ddc_ctrl = MERGE(t2r->ddc_ctrl) & 0x305;
+            if (((t2r->ddc_ctrl >> 8) & 3) == 2)
+                i2c_gpio_set(t2r->i2c, t2r->ddc_ctrl & 1, !!(t2r->ddc_ctrl & 4));
+            else
+                i2c_gpio_set(t2r->i2c, 1, 1);
+            break;
+        case IO_VGA_CTRL:
+            t2r->vga_ctrl = MERGE(t2r->vga_ctrl) & 0xffff;
+            t2r_vga_update(t2r);
+            break;
+        default:
+            break;
+    }
+#undef MERGE
+}
+
+static uint32_t
+t2r_io_dword_read(t2r_t *t2r, int reg)
+{
+    if (reg <= IO_VGA_CTRL)
+        return t2r_config_read(t2r, reg);
+    if ((reg >= IO_MW1) && (reg < (IO_MW1 + (MW_REGS << 2))))
+        return t2r_mw_read(t2r, 1, (reg - IO_MW1) >> 2);
+    if ((reg >= IO_BIOS1) && (reg < (IO_BIOS1 + 0x10)))
+        return t2r->bios_regs[(reg - IO_BIOS1) >> 2];
+    if ((reg >= IO_DAC) && (reg < (IO_DAC + 0x40)))
+        return t2r_dac_read(t2r, ((reg - IO_DAC) >> 2) & 7);
+    if ((reg >= 0xd0) && (reg < 0xe0))
+        return t2r->dma[(reg - 0xd0) >> 2];
+    return 0;
+}
+
+static void
+t2r_io_dword_write(t2r_t *t2r, int reg, uint32_t val, uint32_t mask)
+{
+    if (reg <= IO_VGA_CTRL)
+        t2r_config_write(t2r, reg, val, mask);
+    else if ((reg >= IO_MW1) && (reg < (IO_MW1 + (MW_REGS << 2))))
+        t2r_mw_write(t2r, 1, (reg - IO_MW1) >> 2, val, mask);
+    else if ((reg >= IO_BIOS1) && (reg < (IO_BIOS1 + 0x10))) {
+        uint32_t *r = &t2r->bios_regs[(reg - IO_BIOS1) >> 2];
+
+        *r = (*r & ~mask) | (val & mask);
+    } else if ((reg >= IO_DAC) && (reg < (IO_DAC + 0x40))) {
+        if (mask & 0xff)
+            t2r_dac_write(t2r, ((reg - IO_DAC) >> 2) & 7, val);
+    } else if ((reg >= 0xd0) && (reg < 0xe0)) {
+        uint32_t *r = &t2r->dma[(reg - 0xd0) >> 2];
+
+        *r = (*r & ~mask) | (val & mask);
+    } else if (reg == 0xe0)
+        t2r_log("T2R: DMA trigger %08X -> %08X count %08X cmd %08X\n", t2r->dma[0], t2r->dma[1], t2r->dma[2], t2r->dma[3]);
+}
+
+static uint32_t
+t2r_int_read(t2r_t *t2r, uint32_t addr)
+{
+    addr &= 0xfc;
+    if (addr == 0x00)
+        return t2r->gintp | ((t2r->de[DE_INTP] & 3) << 8);
+    if (addr == 0x04)
+        return t2r->gintm;
+    if ((addr >= 0x80) && (addr <= 0xb0))
+        return t2r_config_read(t2r, addr - 0x80);
+    if ((addr >= 0xb4) && (addr <= 0xc0))
+        return t2r->bios_regs[(addr - 0xb4) >> 2];
+    if ((addr >= 0xd0) && (addr < 0xe0))
+        return t2r->dma[(addr - 0xd0) >> 2];
+    return 0;
+}
+
+static void
+t2r_int_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    addr &= 0xfc;
+    if (addr == 0x00) {
+        t2r->gintp &= ~(val & mask & 3);
+        t2r_update_irq(t2r);
+    } else if (addr == 0x04) {
+        t2r->gintm = (t2r->gintm & ~mask) | (val & mask);
+        t2r_update_irq(t2r);
+    } else if ((addr >= 0x80) && (addr <= 0xb0))
+        t2r_config_write(t2r, addr - 0x80, val, mask);
+    else if ((addr >= 0xb4) && (addr <= 0xc0))
+        t2r_io_dword_write(t2r, IO_BIOS1 + addr - 0xb4, val, mask);
+    else if ((addr >= 0xd0) && (addr <= 0xe0))
+        t2r_io_dword_write(t2r, addr, val, mask);
+}
+
+/* ------------------------------------------------------------------ */
+/* Memory decode                                                      */
+/* ------------------------------------------------------------------ */
+enum {
+    SEL_NONE = 0,
+    SEL_G,
+    SEL_W,
+    SEL_D,
+    SEL_I,
+    SEL_MW0,
+    SEL_MW1,
+    SEL_XY
+};
+
+static __inline uint32_t
+t2r_mw_size(uint32_t sz)
+{
+    sz &= 0x0f;
+    return 0x1000 << ((sz > 0x0d) ? 0x0d : sz);
+}
+
+static __inline int
+t2r_mw_hit(const t2r_t *t2r, int win, uint32_t addr)
+{
+    return (t2r->config1 & (CFG1_EW0 << win)) && !((addr ^ t2r->mw[win][MW_AD]) & ~(t2r_mw_size(t2r->mw[win][MW_SZ]) - 1));
+}
+
+/* Every block has its own address, so all mappings come through here. */
+static int
+t2r_decode(const t2r_t *t2r, uint32_t addr)
+{
+    if ((t2r->config1 & CFG1_EG) && ((addr & 0xffffff00) == t2r->rbase[0]))
+        return SEL_G;
+    if ((t2r->config1 & CFG1_EW) && ((addr & 0xffffff00) == t2r->rbase[1]))
+        return SEL_W;
+    if ((t2r->config1 & CFG1_ED) && ((addr - t2r->rbase[2]) < 0x200))
+        return SEL_D;
+    if ((t2r->config1 & CFG1_EI) && ((addr & 0xffffff00) == t2r->rbase[4]))
+        return SEL_I;
+    if (t2r_mw_hit(t2r, 0, addr))
+        return SEL_MW0;
+    if (t2r_mw_hit(t2r, 1, addr))
+        return SEL_MW1;
+    if (t2r->config1 & CFG1_EXA) {
+        uint32_t xyw = t2r->de[DE_XYW_AD];
+
+        if (!((addr ^ xyw) & ~(t2r_mw_size(xyw >> 8) - 1)))
+            return SEL_XY;
+    }
+    return SEL_NONE;
+}
+
+static uint32_t
+t2r_mw_offset(const t2r_t *t2r, int win, uint32_t addr)
+{
+    uint32_t mask = t2r_mw_size(t2r->mw[win][MW_SZ]) - 1;
+
+    return ((t2r->mw[win][MW_ORG] & 0x01fff000 & ~mask) | (addr & mask)) & (VRAM_SIZE - 1);
+}
+
+static uint32_t
+t2r_mem_read(t2r_t *t2r, uint32_t addr, int bytes)
+{
+    int      sel = t2r_decode(t2r, addr);
+    uint32_t ret = 0xffffffff;
+
+    switch (sel) {
+        case SEL_G:
+            ret = t2r_global_read(t2r, addr) >> ((addr & 3) << 3);
+            break;
+        case SEL_W:
+            ret = t2r_window_read(t2r, addr) >> ((addr & 3) << 3);
+            break;
+        case SEL_D:
+            ret = t2r_de_read(t2r, addr - t2r->rbase[2]) >> ((addr & 3) << 3);
+            break;
+        case SEL_I:
+            ret = t2r_int_read(t2r, addr) >> ((addr & 3) << 3);
+            break;
+        case SEL_MW0:
+        case SEL_MW1:
+            {
+                int win = sel - SEL_MW0;
+                int hdf = (t2r->mw[win][MW_CTRL] >> 16) & 7;
+
+                if ((t2r->mw[win][MW_CTRL] >> 4) & 3)
+                    break; /* virtual buffer, which this board does not have, or off */
+                addr = t2r_mw_offset(t2r, win, addr);
+                if (hdf)
+                    ret = t2r_hdf(t2r_vram_r32(t2r, addr), hdf) >> ((addr & 3) << 3);
+                else
+                    ret = t2r_vram_rpix(t2r, addr, bytes);
+                cycles -= video_timing_get(&t2r->svga.timing)->read_l;
+                break;
+            }
+        case SEL_XY:
+            if (t2r->xfer == OPC_RXFER) {
+                if (!t2r->xfer_bytes) {
+                    t2r->xfer_data  = t2r_xfer_read(t2r);
+                    t2r->xfer_bytes = 4;
+                }
+                ret = t2r->xfer_data;
+                if (bytes < 4)
+                    t2r->xfer_data >>= bytes << 3;
+                t2r->xfer_bytes = (t2r->xfer_bytes > bytes) ? (t2r->xfer_bytes - bytes) : 0;
+            }
+            break;
+
+        default:
+            break;
+    }
+    return ret;
+}
+
+static void
+t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
+{
+    int      sel   = t2r_decode(t2r, addr);
+    int      shift = (addr & 3) << 3;
+    uint32_t mask  = (bytes == 4) ? 0xffffffff : (((1U << (bytes << 3)) - 1) << shift);
+
+    switch (sel) {
+        case SEL_G:
+            t2r_global_write(t2r, addr, val << shift, mask);
+            break;
+        case SEL_W:
+            t2r_window_write(t2r, addr, val << shift, mask);
+            break;
+        case SEL_D:
+            t2r_de_write(t2r, addr - t2r->rbase[2], val << shift, mask);
+            break;
+        case SEL_I:
+            t2r_int_write(t2r, addr, val << shift, mask);
+            break;
+        case SEL_MW0:
+        case SEL_MW1:
+            {
+                int      win  = sel - SEL_MW0;
+                int      hdf  = (t2r->mw[win][MW_CTRL] >> 16) & 7;
+                uint32_t pl   = t2r->mw[win][MW_MASK];
+                uint32_t data = val << shift;
+
+                if ((t2r->mw[win][MW_CTRL] >> 24) & 3)
+                    break;
+                addr = t2r_mw_offset(t2r, win, addr);
+                if (hdf || (pl != 0xffffffff)) {
+                    data = t2r_hdf(data, hdf);
+                    mask = t2r_hdf(mask, hdf) & pl;
+                    addr &= ~3;
+                    t2r_vram_wpix(t2r, addr, (t2r_vram_r32(t2r, addr) & ~mask) | (data & mask), 4);
+                } else
+                    t2r_vram_wpix(t2r, addr, val, bytes);
+                cycles -= video_timing_get(&t2r->svga.timing)->write_l;
+                break;
+            }
+        case SEL_XY:
+            if (t2r->xfer == OPC_WXFER) {
+                if (bytes == 4) {
+                    t2r_xfer_write(t2r, val);
+                    break;
+                }
+                /* Collect smaller writes into dwords. */
+                t2r->xfer_data |= (val & ((1U << (bytes << 3)) - 1)) << (t2r->xfer_bytes << 3);
+                t2r->xfer_bytes += bytes;
+                if (t2r->xfer_bytes >= 4) {
+                    uint32_t dw = t2r->xfer_data;
+
+                    t2r->xfer_data  = 0;
+                    t2r->xfer_bytes = 0;
+                    t2r_xfer_write(t2r, dw);
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+static uint8_t
+t2r_readb(uint32_t addr, void *priv)
+{
+    return t2r_mem_read((t2r_t *) priv, addr, 1);
+}
+
+static uint16_t
+t2r_readw(uint32_t addr, void *priv)
+{
+    if ((addr & 3) == 3)
+        return t2r_readb(addr, priv) | (t2r_readb(addr + 1, priv) << 8);
+    return t2r_mem_read((t2r_t *) priv, addr, 2);
+}
+
+static uint32_t
+t2r_readl(uint32_t addr, void *priv)
+{
+    if (addr & 3)
+        return t2r_readw(addr, priv) | ((uint32_t) t2r_readw(addr + 2, priv) << 16);
+    return t2r_mem_read((t2r_t *) priv, addr, 4);
+}
+
+static void
+t2r_writeb(uint32_t addr, uint8_t val, void *priv)
+{
+    t2r_mem_write((t2r_t *) priv, addr, val, 1);
+}
+
+static void
+t2r_writew(uint32_t addr, uint16_t val, void *priv)
+{
+    if ((addr & 3) == 3) {
+        t2r_writeb(addr, val, priv);
+        t2r_writeb(addr + 1, val >> 8, priv);
+    } else
+        t2r_mem_write((t2r_t *) priv, addr, val, 2);
+}
+
+static void
+t2r_writel(uint32_t addr, uint32_t val, void *priv)
+{
+    if (addr & 3) {
+        t2r_writew(addr, val, priv);
+        t2r_writew(addr + 2, val >> 16, priv);
+    } else
+        t2r_mem_write((t2r_t *) priv, addr, val, 4);
+}
+
+static void
+t2r_recalcmapping(t2r_t *t2r)
+{
+    int mem = !!(t2r->pci_command & PCI_COMMAND_MEM);
+
+    if (mem && (t2r->config1 & (CFG1_EG | CFG1_EW | CFG1_ED | CFG1_EI))) {
+        /* The blocks sit within 64 KB of each other: in BAR4, or in the
+           real-mode window the BIOS moves them to. */
+        uint32_t low  = 0xffffffff;
+        uint32_t high = 0;
+
+        for (int i = 0; i < 5; i++) {
+            static const uint32_t en[5] = { CFG1_EG, CFG1_EW, CFG1_ED, 0, CFG1_EI };
+
+            if (t2r->config1 & en[i]) {
+                if (t2r->rbase[i] < low)
+                    low = t2r->rbase[i];
+                if (t2r->rbase[i] > high)
+                    high = t2r->rbase[i];
+            }
+        }
+        low &= ~MEM_GRANULARITY_MASK;
+        high = (high + 0x200 + MEM_GRANULARITY_MASK) & ~MEM_GRANULARITY_MASK;
+        if ((high - low) > 0x10000)
+            high = low + 0x10000;
+        mem_mapping_set_addr(&t2r->reg_mapping, low, high - low);
+    } else
+        mem_mapping_disable(&t2r->reg_mapping);
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t size = t2r_mw_size(t2r->mw[i][MW_SZ]);
+
+        if (mem && (t2r->config1 & (CFG1_EW0 << i)) && (t2r->mw[i][MW_AD] & ~(size - 1)))
+            mem_mapping_set_addr(&t2r->mw_mapping[i], t2r->mw[i][MW_AD] & ~(size - 1), size);
+        else
+            mem_mapping_disable(&t2r->mw_mapping[i]);
+    }
+
+    if (mem && (t2r->config1 & CFG1_EXA)) {
+        uint32_t size = t2r_mw_size(t2r->de[DE_XYW_AD] >> 8);
+
+        mem_mapping_set_addr(&t2r->xyw_mapping, t2r->de[DE_XYW_AD] & ~(size - 1), size);
+    } else
+        mem_mapping_disable(&t2r->xyw_mapping);
+
+    if (mem && (t2r->rom_bar & 1) && (t2r->config1 & CFG1_EE) && (t2r->rom_bar & 0xfffe0000))
+        mem_mapping_set_addr(&t2r->bios_rom.mapping, t2r->rom_bar & 0xfffe0000, 0x8000);
+    else
+        mem_mapping_disable(&t2r->bios_rom.mapping);
+}
+
+/* ------------------------------------------------------------------ */
+/* VGA                                                                */
+/* ------------------------------------------------------------------ */
+static void
+t2r_vga_mapping(t2r_t *t2r)
+{
+    svga_t *svga = &t2r->svga;
+
+    if ((t2r->pci_command & PCI_COMMAND_MEM) && ((t2r->vga_ctrl & (VGA_EN | VGA_MEM_EN)) == (VGA_EN | VGA_MEM_EN))) {
+        switch (svga->gdcreg[6] & 0x0c) {
+            case 0x00:
+                mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x20000);
+                svga->banked_mask = 0xffff;
+                break;
+            case 0x04:
+                mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
+                svga->banked_mask = 0xffff;
+                break;
+            case 0x08:
+                mem_mapping_set_addr(&svga->mapping, 0xb0000, 0x08000);
+                svga->banked_mask = 0x7fff;
+                break;
+            default:
+                mem_mapping_set_addr(&svga->mapping, 0xb8000, 0x08000);
+                svga->banked_mask = 0x7fff;
+                break;
+        }
+    } else
+        mem_mapping_disable(&svga->mapping);
+
+    svga->read_bank = svga->write_bank = (t2r->vga_ctrl >> 8) << 13;
+}
+
+static void
+t2r_vga_out(uint16_t addr, uint8_t val, void *priv)
+{
+    t2r_t  *t2r  = (t2r_t *) priv;
+    svga_t *svga = &t2r->svga;
+    uint8_t old;
+
+    if (((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
+        addr ^= 0x60;
+
+    switch (addr) {
+        case 0x3c6:
+        case 0x3c7:
+        case 0x3c8:
+        case 0x3c9:
+            if (t2r->vga_ctrl & VGA_VDE)
+                ibm_rgb528_ramdac_out(addr, 0, val, svga->ramdac, svga);
+            return;
+
+        case 0x3cf:
+            if ((svga->gdcaddr & 15) == 6) {
+                svga_out(addr, val, svga);
+                t2r_vga_mapping(t2r);
+                return;
+            }
+            break;
+
+        case 0x3d4:
+            svga->crtcreg = val & 0x3f;
+            return;
+        case 0x3d5:
+            if (svga->crtcreg > 0x18)
+                return;
+            if ((svga->crtcreg < 7) && (svga->crtc[0x11] & 0x80))
+                return;
+            if ((svga->crtcreg == 7) && (svga->crtc[0x11] & 0x80))
+                val = (svga->crtc[7] & ~0x10) | (val & 0x10);
+            old                        = svga->crtc[svga->crtcreg];
+            svga->crtc[svga->crtcreg] = val;
+            if (old != val) {
+                if ((svga->crtcreg < 0xe) || (svga->crtcreg > 0x10)) {
+                    if ((svga->crtcreg == 0xc) || (svga->crtcreg == 0xd)) {
+                        svga->fullchange = 3;
+                        if (!t2r_native(t2r))
+                            svga->memaddr_latch = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
+                    } else {
+                        svga->fullchange = svga->monitor->mon_changeframecount;
+                        svga_recalctimings(svga);
+                    }
+                }
+            }
+            return;
+
+        default:
+            break;
+    }
+    svga_out(addr, val, svga);
+}
+
+static uint8_t
+t2r_vga_in(uint16_t addr, void *priv)
+{
+    t2r_t  *t2r  = (t2r_t *) priv;
+    svga_t *svga = &t2r->svga;
+
+    if (((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
+        addr ^= 0x60;
+
+    switch (addr) {
+        case 0x3c6:
+        case 0x3c7:
+        case 0x3c8:
+        case 0x3c9:
+            if (t2r->vga_ctrl & VGA_VDE)
+                return ibm_rgb528_ramdac_in(addr, 0, svga->ramdac, svga);
+            return 0xff;
+        case 0x3d4:
+            return svga->crtcreg;
+        case 0x3d5:
+            return (svga->crtcreg > 0x18) ? 0xff : svga->crtc[svga->crtcreg];
+
+        default:
+            break;
+    }
+    return svga_in(addr, svga);
+}
+
+static void
+t2r_vga_update(t2r_t *t2r)
+{
+    int on = (t2r->pci_command & PCI_COMMAND_IO) && (t2r->vga_ctrl & VGA_EN);
+
+    if (on != t2r->vga_io) {
+        if (on)
+            io_sethandler(0x03a0, 0x0040, t2r_vga_in, NULL, NULL, t2r_vga_out, NULL, NULL, t2r);
+        else
+            io_removehandler(0x03a0, 0x0040, t2r_vga_in, NULL, NULL, t2r_vga_out, NULL, NULL, t2r);
+        t2r->vga_io = on;
+    }
+    t2r_vga_mapping(t2r);
+    t2r->svga.fullchange = t2r->svga.monitor->mon_changeframecount;
+    svga_recalctimings(&t2r->svga);
+}
+
+/* ------------------------------------------------------------------ */
+/* Display                                                            */
+/* ------------------------------------------------------------------ */
+static void
+t2r_native_timings(t2r_t *t2r)
+{
+    svga_t         *svga  = &t2r->svga;
+    const uint32_t *g     = t2r->global;
+    int             hdisp = g[G_CRT_HAC] & 0x3fff;
+    int             hblnk = g[G_CRT_HBL] & 0x3fff;
+    int             vdisp = g[G_CRT_VAC] & 0x0fff;
+    int             vblnk = g[G_CRT_VBL] & 0x0fff;
+    int             bytes = 0;
+    double          freq;
+
+    svga->hoverride         = 1;
+    svga->char_width        = 1;
+    svga->dots_per_clock    = 1;
+    svga->fb_only           = 1;
+    svga->adv_flags        |= FLAG_NO_SHIFT3;
+    svga->rowoffset         = g[G_DB_PTCH] & 0xfff0;
+    svga->memaddr_latch     = g[G_DB_ADR] & 0x01fffff0 & (VRAM_SIZE - 1);
+    svga->rowcount          = g[G_CRT_ZOOM] & 0x0f;
+    svga->linedbl           = 0;
+    svga->lowres            = 0;
+    svga->interlace         = 0;
+    svga->split             = 0xffffff;
+    svga->vram_display_mask = VRAM_SIZE - 1;
+
+    svga->monitor->mon_overscan_x = 16;
+    svga->monitor->mon_overscan_y = 16;
+
+    if (!t2r_native_on(t2r) || !hdisp || !vdisp || !hblnk || !vblnk) {
+        /* Off or half programmed: blank, with sane timing. */
+        svga->render     = svga_render_blank;
+        svga->hdisp      = 640;
+        svga->hdisp_time = 80;
+        svga->htotal     = 100;
+        svga->dispend = svga->vblankstart = svga->vsyncstart = 480;
+        svga->vtotal                                         = 525;
+        svga->clock = (cpuclock * (double) (1ULL << 32)) / (25175000.0 / 8.0);
+        return;
+    }
+
+    /* The CRT clock takes one 64-bit word of the RAMDAC pixel port, whose
+       format says how many pixels that is. */
+    for (bytes = 4; bytes >= 1; bytes--) {
+        if (ibm_rgb528_ramdac_set_render(svga->ramdac, svga, bytes))
+            break;
+    }
+    if (!bytes) {
+        svga->render = svga_render_blank;
+        bytes        = 1;
+    }
+
+    /* Registers are written one at a time, so odd sizes come up on the way
+       from one mode to the next. */
+    if (((hdisp << 3) / bytes) > 2048)
+        svga->render = svga_render_blank;
+
+    freq = ibm_rgb528_getclock_pll(0x04, svga->ramdac);
+    if (freq < 1000000.0)
+        freq = 25175000.0;
+    freq = (freq * bytes) / 8.0;
+
+    svga->clock       = (cpuclock * (double) (1ULL << 32)) / freq;
+    svga->hdisp_time  = hdisp;
+    svga->hdisp       = MIN((hdisp << 3) / bytes, 2048);
+    svga->htotal      = hdisp + hblnk;
+    svga->dispend     = vdisp;
+    svga->vblankstart = vdisp;
+    svga->vsyncstart  = vdisp + (g[0x48 >> 2] & 0x0fff);
+    svga->vtotal      = vdisp + vblnk;
+
+    t2r_log("T2R: %ix%i, %i bytes per pixel, pitch %i, total %ix%i, %f MHz\n", svga->hdisp, vdisp, bytes,
+            svga->rowoffset, svga->htotal, svga->vtotal, (freq * 8.0) / bytes / 1000000.0);
+}
+
+static void
+t2r_recalctimings(svga_t *svga)
+{
+    t2r_t *t2r = (t2r_t *) svga->priv;
+
+    /* Called from svga_init before the RAMDAC exists. */
+    if (!svga->ramdac)
+        return;
+
+    if (t2r_native(t2r)) {
+        t2r_native_timings(t2r);
+        return;
+    }
+
+    svga->hoverride         = 0;
+    svga->fb_only           = 0;
+    svga->adv_flags        &= ~FLAG_NO_SHIFT3;
+    svga->vram_display_mask = 0x3ffff;
+    svga->monitor->mon_overscan_x = 16;
+    ibm_rgb528_recalctimings(svga->ramdac, svga);
+}
+
+static void
+t2r_vblank_start(svga_t *svga)
+{
+    t2r_t *t2r = (t2r_t *) svga->priv;
+
+    if (t2r->db_pending) {
+        t2r->db_pending     = 0;
+        svga->memaddr_latch = t2r->global[G_DB_ADR] & 0x01fffff0 & (VRAM_SIZE - 1);
+        svga->fullchange    = svga->monitor->mon_changeframecount;
+    }
+
+    if (!t2r_native_on(t2r))
+        return;
+
+    if (t2r->fields >= (int) (t2r->global[G_INT_VCNT] & 0xff)) {
+        t2r->fields = 0;
+        t2r->gintp |= GINT_VB;
+    } else
+        t2r->fields++;
+    /* TODO: at the programmed line rather than once a frame. */
+    t2r->gintp |= GINT_HB;
+    t2r_update_irq(t2r);
+}
+
+/* ------------------------------------------------------------------ */
+/* I/O and PCI                                                        */
+/* ------------------------------------------------------------------ */
+static uint8_t
+t2r_io_readb(uint16_t addr, void *priv)
+{
+    return t2r_io_dword_read((t2r_t *) priv, addr & 0xfc) >> ((addr & 3) << 3);
+}
+
+static uint16_t
+t2r_io_readw(uint16_t addr, void *priv)
+{
+    if (addr & 1)
+        return t2r_io_readb(addr, priv) | (t2r_io_readb(addr + 1, priv) << 8);
+    return t2r_io_dword_read((t2r_t *) priv, addr & 0xfc) >> ((addr & 3) << 3);
+}
+
+static uint32_t
+t2r_io_readl(uint16_t addr, void *priv)
+{
+    if (addr & 3)
+        return t2r_io_readw(addr, priv) | ((uint32_t) t2r_io_readw(addr + 2, priv) << 16);
+    return t2r_io_dword_read((t2r_t *) priv, addr & 0xfc);
+}
+
+static void
+t2r_io_writeb(uint16_t addr, uint8_t val, void *priv)
+{
+    int shift = (addr & 3) << 3;
+
+    t2r_io_dword_write((t2r_t *) priv, addr & 0xfc, (uint32_t) val << shift, 0xffU << shift);
+}
+
+static void
+t2r_io_writew(uint16_t addr, uint16_t val, void *priv)
+{
+    int shift = (addr & 3) << 3;
+
+    if (addr & 1) {
+        t2r_io_writeb(addr, val, priv);
+        t2r_io_writeb(addr + 1, val >> 8, priv);
+    } else
+        t2r_io_dword_write((t2r_t *) priv, addr & 0xfc, (uint32_t) val << shift, 0xffffU << shift);
+}
+
+static void
+t2r_io_writel(uint16_t addr, uint32_t val, void *priv)
+{
+    if (addr & 3) {
+        t2r_io_writew(addr, val, priv);
+        t2r_io_writew(addr + 2, val >> 16, priv);
+    } else
+        t2r_io_dword_write((t2r_t *) priv, addr & 0xfc, val, 0xffffffff);
+}
+
+static void
+t2r_io_update(t2r_t *t2r)
+{
+    uint16_t base = (t2r->pci_command & PCI_COMMAND_IO) ? (t2r->bar[5] & 0xff00) : 0;
+
+    if (base == t2r->io_base)
+        return;
+    if (t2r->io_base)
+        io_removehandler(t2r->io_base, 0x0100, t2r_io_readb, t2r_io_readw, t2r_io_readl,
+                         t2r_io_writeb, t2r_io_writew, t2r_io_writel, t2r);
+    if (base)
+        io_sethandler(base, 0x0100, t2r_io_readb, t2r_io_readw, t2r_io_readl,
+                      t2r_io_writeb, t2r_io_writew, t2r_io_writel, t2r);
+    t2r->io_base = base;
+}
+
+static uint8_t
+t2r_pci_read(int func, int addr, UNUSED(int len), void *priv)
+{
+    const t2r_t *t2r = (t2r_t *) priv;
+
+    if (func)
+        return 0xff;
+
+    switch (addr) {
+        case 0x00:
+            return 0x5d;
+        case 0x01:
+            return 0x10;
+        case 0x02:
+            return 0x3d;
+        case 0x03:
+            return 0x49;
+        case 0x04:
+            return t2r->pci_command;
+        case 0x06:
+            return 0x80; /* fast back to back */
+        case 0x07:
+            return 0x02; /* medium DEVSEL */
+        case 0x0b:
+            return 0x03;
+        case 0x10 ... 0x27:
+            {
+                static const uint8_t flags[6] = { 0x08, 0x08, 0x00, 0x00, 0x00, 0x01 };
+                int                  bar      = (addr - 0x10) >> 2;
+
+                return (t2r->bar[bar] | flags[bar]) >> ((addr & 3) << 3);
+            }
+        case 0x2c:
+            return 0x5d;
+        case 0x2d:
+            return 0x10;
+        case 0x2e:
+            return 0x04;
+        case 0x30 ... 0x33:
+            return t2r->rom_bar >> ((addr & 3) << 3);
+        case 0x3c:
+            return t2r->int_line;
+        case 0x3d:
+            return PCI_INTA;
+
+        default:
+            return 0x00;
+    }
+}
+
+static void
+t2r_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
+{
+    static const uint32_t masks[6] = { 0xff800000, 0xff800000, 0xffc00000, 0xffc00000, 0xffff0000, 0x0000ff00 };
+    t2r_t                *t2r      = (t2r_t *) priv;
+    int                   shift    = (addr & 3) << 3;
+
+    if (func)
+        return;
+
+    switch (addr) {
+        case 0x04:
+            t2r->pci_command = val & 0x27;
+            t2r_io_update(t2r);
+            t2r_vga_update(t2r);
+            t2r_recalcmapping(t2r);
+            break;
+
+        case 0x10 ... 0x27:
+            {
+                int bar = (addr - 0x10) >> 2;
+
+                t2r->bar[bar] = ((t2r->bar[bar] & ~(0xffU << shift)) | ((uint32_t) val << shift)) & masks[bar];
+                /* The BARs shadow into the decode registers. */
+                switch (bar) {
+                    case 0:
+                    case 1:
+                        t2r->mw[bar][MW_AD] = t2r->bar[bar];
+                        break;
+                    case 2:
+                        t2r->de[DE_XYW_AD] = (t2r->de[DE_XYW_AD] & 0xfff) | t2r->bar[2];
+                        break;
+                    case 4:
+                        t2r->rbase[0] = t2r->bar[4];
+                        t2r->rbase[1] = t2r->bar[4] + 0x2000;
+                        t2r->rbase[2] = t2r->bar[4] + 0x4000;
+                        t2r->rbase[4] = t2r->bar[4] + 0x8000;
+                        break;
+                    case 5:
+                        t2r_io_update(t2r);
+                        break;
+                    default:
+                        break;
+                }
+                t2r_recalcmapping(t2r);
+                break;
+            }
+
+        case 0x30 ... 0x33:
+            t2r->rom_bar = ((t2r->rom_bar & ~(0xffU << shift)) | ((uint32_t) val << shift)) & 0xfffe0001;
+            t2r->rbase_e = t2r->rom_bar & 0xfffe0000;
+            t2r_recalcmapping(t2r);
+            break;
+
+        case 0x3c:
+            t2r->int_line = val;
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void
+t2r_reset(void *priv)
+{
+    t2r_t *t2r = (t2r_t *) priv;
+
+    t2r->pci_command = 0;
+    memset(t2r->bar, 0x00, sizeof(t2r->bar));
+    memset(t2r->rbase, 0x00, sizeof(t2r->rbase));
+    memset(t2r->global, 0x00, sizeof(t2r->global));
+    memset(t2r->mw, 0x00, sizeof(t2r->mw));
+    memset(t2r->de, 0x00, sizeof(t2r->de));
+    memset(t2r->bios_regs, 0x00, sizeof(t2r->bios_regs));
+    memset(t2r->dma, 0x00, sizeof(t2r->dma));
+    t2r->rom_bar  = 0;
+    t2r->rbase_e  = 0;
+    t2r->config1  = 0x00002004;
+    t2r->config2  = 0x29030f10;
+    t2r->sgram    = 0;
+    t2r->sswtch   = 0;
+    t2r->ddc_ctrl = 0;
+    t2r->vga_ctrl = 0;
+    t2r->mwc_fcnt = 0xff;
+    t2r->gintp    = 0;
+    t2r->gintm    = 0;
+
+    t2r->de[DE_XYW_AD] = 0x00000080;
+    t2r->de[DE_SORG]   = 0x80000000;
+    t2r->de[DE_DORG]   = 0x80000000;
+    t2r->de[DE_DL_ADR] = 0x81fffff0;
+
+    t2r->xfer       = 0;
+    t2r->clipped    = 0;
+    t2r->db_pending = 0;
+    t2r->fields     = 0;
+
+    i2c_gpio_set(t2r->i2c, 1, 1);
+    t2r_update_irq(t2r);
+    t2r_io_update(t2r);
+    t2r_recalcmapping(t2r);
+    t2r_vga_update(t2r);
+}
+
+static void *
+t2r_init(const device_t *info)
+{
+    t2r_t  *t2r  = (t2r_t *) calloc(1, sizeof(t2r_t));
+    svga_t *svga = &t2r->svga;
+
+    rom_init(&t2r->bios_rom, ROM_REVOLUTION3D, 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
+    mem_mapping_disable(&t2r->bios_rom.mapping);
+
+    video_inform_card(&svga->timing, &timing_t2r_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
+
+    svga_init(info, svga, t2r, VRAM_SIZE, t2r_recalctimings, t2r_vga_in, t2r_vga_out, NULL, NULL);
+
+    svga->ramdac    = device_add(&ibm_rgb524_ramdac_device);
+    svga->clock_gen = svga->ramdac;
+    svga->getclock  = ibm_rgb528_getclock;
+    ibm_rgb528_ramdac_set_ref_clock(svga->ramdac, svga, 25175000.0f);
+    ibm_rgb528_ramdac_set_port_sel_only(svga->ramdac, svga, 1);
+    svga->dac_hwcursor_draw = ibm_rgb528_hwcursor_draw;
+    svga->decode_mask       = VRAM_SIZE - 1;
+    svga->vblank_start      = t2r_vblank_start;
+
+    mem_mapping_add(&t2r->reg_mapping, 0, 0, t2r_readb, t2r_readw, t2r_readl, t2r_writeb, t2r_writew, t2r_writel,
+                    NULL, MEM_MAPPING_EXTERNAL, t2r);
+    for (int i = 0; i < 2; i++)
+        mem_mapping_add(&t2r->mw_mapping[i], 0, 0, t2r_readb, t2r_readw, t2r_readl, t2r_writeb, t2r_writew, t2r_writel,
+                        NULL, MEM_MAPPING_EXTERNAL, t2r);
+    mem_mapping_add(&t2r->xyw_mapping, 0, 0, t2r_readb, t2r_readw, t2r_readl, t2r_writeb, t2r_writew, t2r_writel,
+                    NULL, MEM_MAPPING_EXTERNAL, t2r);
+
+    t2r->i2c = i2c_gpio_init("ddc_t2r");
+    t2r->ddc = ddc_init(i2c_gpio_get_bus(t2r->i2c));
+
+    pci_add_card(PCI_ADD_NORMAL, t2r_pci_read, t2r_pci_write, t2r, &t2r->pci_slot);
+
+    t2r_reset(t2r);
+
+    return t2r;
+}
+
+static int
+t2r_available(void)
+{
+    return rom_present(ROM_REVOLUTION3D);
+}
+
+static void
+t2r_close(void *priv)
+{
+    t2r_t *t2r = (t2r_t *) priv;
+
+    ddc_close(t2r->ddc);
+    i2c_gpio_close(t2r->i2c);
+    svga_close(&t2r->svga);
+    free(t2r);
+}
+
+static void
+t2r_speed_changed(void *priv)
+{
+    t2r_t *t2r = (t2r_t *) priv;
+
+    svga_recalctimings(&t2r->svga);
+}
+
+static void
+t2r_force_redraw(void *priv)
+{
+    t2r_t *t2r = (t2r_t *) priv;
+
+    t2r->svga.fullchange = t2r->svga.monitor->mon_changeframecount;
+}
+
+const device_t number9_revolution3d_pci_device = {
+    .name          = "Number Nine Revolution 3D (Ticket to Ride) (PCI)",
+    .internal_name = "revolution3d_pci",
+    .flags         = DEVICE_PCI,
+    .local         = 0,
+    .init          = t2r_init,
+    .close         = t2r_close,
+    .reset         = t2r_reset,
+    .available     = t2r_available,
+    .speed_changed = t2r_speed_changed,
+    .force_redraw  = t2r_force_redraw,
+    .config        = NULL
+};

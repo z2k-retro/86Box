@@ -224,6 +224,7 @@ add_library(vid OBJECT
 
     # Weitek
     vid_p9100.c
+    vid_number9_t2r.c
 
     # Texas Instruments TMS34010 (TIGA)
     vid_tms34010.c
