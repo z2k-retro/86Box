@@ -196,11 +196,16 @@
 
 /* Measured by benchmarks on a real board (Final Reality, 3DMark 99): 24.6 to
    25.1 Mpixel/s of textured pixels, 184000 triangles of 25 pixels a second.
-   Fills run at 774 MB/s; copies are assumed to take twice as long. */
+   Fills run at 774 MB/s. */
 #define T2R_TIME_PIXEL   0.040
 #define T2R_TIME_TRI     5.4
 #define T2R_TIME_FILL    (1.0 / 774.0)
 #define T2R_TIME_CMD     0.3
+/* 2D, measured with probe 4 on a card: us per byte and per line. */
+#define T2R_TIME_COPY    (1.0 / 265.0)
+#define T2R_TIME_COPYDST (1.0 / 190.0)
+#define T2R_TIME_DST     (1.0 / 350.0)
+#define T2R_TIME_LINE    0.2
 
 /* The 2D data cache, filled through the XY window while no transfer runs. The
    Windows driver uses it as two halves of 64 bytes. */
@@ -291,7 +296,7 @@ typedef struct t2r_t {
     uint64_t      busy_until; /* end of everything started so far */
     uint64_t      list_start; /* when the last display list gets its turn */
 
-    int           nomul;    /* multiplying with the screen gives black */
+    int           chipblend; /* 16 bpp blending with the chip's faults */
     int           log3d;
     int           nstates;
     struct t2r_state_t *states;
@@ -558,22 +563,88 @@ t2r_blend_factor(int f, int is_dst, uint32_t s, uint32_t d, uint32_t as, uint32_
 }
 
 /* The OpenGL style blending unit behind every drawing command. */
+/* Blending as a real board does it, fitted to 155 captures from one (all pairs
+   of factors at 565 and 1555). Factors have five bits, and 31 counts as one.
+   At 16 bpp the chip forgets to scale: a colour used as a factor is the bare 5
+   or 6 bit field, so white is 31 or 63 out of 255 and multiplying two pictures
+   gives almost black. Alpha is bit 15 of the pixel there, even at 565, where
+   that is the top bit of red. This is why real boards show no walls in 3DMark
+   99's first person test and no sky in its race. */
+static __inline uint32_t
+t2r_chip_factor(uint32_t f, uint32_t other, uint32_t as, uint32_t ad)
+{
+    uint32_t v;
+
+    switch ((f >> 1) & 3) {
+        case 0:
+            v = 0;
+            break;
+        case 1:
+            v = other;
+            break;
+        case 2:
+            v = as;
+            break;
+        default:
+            v = ad;
+            break;
+    }
+    if (f & 1)
+        v ^= 0xff;
+    v >>= 3;
+    return v + (v == 31);
+}
+
 static uint32_t
-t2r_blend(const t2r_t *t2r, uint32_t src, uint32_t dst)
+t2r_blend_chip(const t2r_t *t2r, uint32_t src, uint32_t dst, int fmt)
+{
+    static const uint8_t lost[4][3] = { { 6, 5, 5 }, { 3, 3, 3 }, { 0, 0, 0 }, { 3, 2, 3 } }; /* B, G, R */
+    uint32_t             acn        = t2r->de[DE_ACNTRL];
+    uint32_t             as         = src >> 24;
+    uint32_t             ad         = dst >> 24;
+    uint32_t             out;
+
+    if (fmt == 3) {
+        as = (src & 0x00800000) ? 0xff : 0;
+        ad = (dst & 0x00800000) ? 0xff : 0;
+    } else if (fmt == 1)
+        as = (as & 0x80) ? 0xff : 0;
+    out = as << 24;
+    if (fmt == 2) {
+        /* Alpha is blended like a colour. */
+        uint32_t v = ((as * t2r_chip_factor(acn, ad, as, ad)) >> 5) + ((ad * t2r_chip_factor(acn >> 4, as, as, ad)) >> 5);
+
+        out = ((v > 255) ? 255 : v) << 24;
+    }
+    if (acn & 0x100)
+        as = t2r->de[DE_ALPHA] & 0xff;
+    if (acn & 0x200)
+        ad = (t2r->de[DE_ALPHA] >> 8) & 0xff;
+
+    for (int i = 0; i < 3; i++) {
+        int      n = lost[fmt][i];
+        uint32_t s = (src >> (i << 3)) & 0xff;
+        uint32_t d = ((dst >> (i << 3)) & 0xff) >> n;
+        uint32_t v = (s * t2r_chip_factor(acn, d, as, ad)) >> 5;
+
+        if (n)
+            v &= ~1U;
+        v += ((d << n) * t2r_chip_factor(acn >> 4, s >> n, as, ad)) >> 5;
+        out |= ((v > 255) ? 255 : v) << (i << 3);
+    }
+    return out;
+}
+
+static uint32_t
+t2r_blend(const t2r_t *t2r, uint32_t src, uint32_t dst, int fmt)
 {
     uint32_t acn = t2r->de[DE_ACNTRL];
     uint32_t as  = src >> 24;
     uint32_t ad  = dst >> 24;
     uint32_t out = 0;
 
-    /* On videos of real boards everything drawn as source times screen, with a
-       factor of zero for the screen itself, is black: the sky of 3DMark 99's
-       race and the walls of its first person test, for example. With this
-       option both look as they do there. Why the chip does it is not known,
-       and the manual describes the mode as working, so programs get what they
-       meant to draw unless the option is on. */
-    if (t2r->nomul && ((acn & 0x77) == 0x02))
-        return src & 0xff000000;
+    if ((fmt == 2) || (t2r->chipblend && (fmt != 0)))
+        return t2r_blend_chip(t2r, src, dst, fmt);
 
     /* Constant alphas, of which the low three bits do not count. */
     if (acn & 0x100) {
@@ -665,7 +736,7 @@ t2r_pixel(t2r_t *t2r, const t2r_draw_t *d, int x, int y, uint32_t addr, uint32_t
     }
 
     if (d->blend)
-        src = t2r_pack(t2r_blend(t2r, t2r_unpack(src, d->fmt), t2r_unpack(t2r_vram_rpix(t2r, addr, d->bytes), d->fmt)), d->fmt);
+        src = t2r_pack(t2r_blend(t2r, t2r_unpack(src, d->fmt), t2r_unpack(t2r_vram_rpix(t2r, addr, d->bytes), d->fmt), d->fmt), d->fmt);
     t2r_store(t2r, d, addr, src);
     return 1;
 }
@@ -775,7 +846,14 @@ t2r_bitblt(t2r_t *t2r)
     }
 
 done:
-    t2r->work += T2R_TIME_CMD + ((double) w * h * d.bytes * ((d.cmd & CMD_SOLID) ? T2R_TIME_FILL : (2.0 * T2R_TIME_FILL)));
+    {
+        int    rop  = (d.cmd >> 8) & 0xf;
+        int    rsrc = !(d.cmd & (CMD_SOLID | CMD_STPLE)) && (((rop >> 2) ^ rop) & 3);
+        int    rdst = !!(((rop >> 1) ^ rop) & 5);
+        double byte = rsrc ? (rdst ? T2R_TIME_COPYDST : T2R_TIME_COPY) : (rdst ? T2R_TIME_DST : T2R_TIME_FILL);
+
+        t2r->work += T2R_TIME_CMD + ((double) w * h * d.bytes * byte) + (rsrc ? (h * T2R_TIME_LINE) : 0.0);
+    }
     t2r->last_x = dx;
     t2r->last_y = dy;
 }
@@ -1152,8 +1230,9 @@ t2r_texel_decode(int fmt, uint32_t t)
 #define X2(v) (((v) & 3) * 0x55)
 #define X3(v) ((((v) & 7) << 5) | (((v) & 7) << 2) | (((v) & 7) >> 1))
 #define X4(v) (((v) & 15) * 0x11)
-#define X5(v) ((((v) & 31) << 3) | (((v) & 31) >> 2))
-#define X6(v) ((((v) & 63) << 2) | (((v) & 63) >> 4))
+/* Measured on a card: colours of 5 and 6 bits are only shifted up. */
+#define X5(v) (((v) & 31) << 3)
+#define X6(v) (((v) & 63) << 2)
 #define ARGB(a, r, g, b) (((uint32_t) (a) << 24) | ((r) << 16) | ((g) << 8) | (b))
     switch (fmt) {
         case 0x0c:
@@ -1174,7 +1253,7 @@ t2r_texel_decode(int fmt, uint32_t t)
         case 0x05:
         case 0x09:
         case 0x12:
-            return ARGB(255, X5(t >> 11), X6(t >> 5), X5(t));
+            return ARGB(0, X5(t >> 11), X6(t >> 5), X5(t)); /* alpha 0: measured */
         default:
             return t;
     }
@@ -1484,12 +1563,13 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
         /* Second trilinear pass: fade the next level in over the first. */
         col = t2r_fade(col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt), frac);
     } else if (t->acn & 0x400)
-        col = t2r_blend(t2r, col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt));
+        col = t2r_blend(t2r, col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt), t->d.fmt);
 
     if ((t->c3d & C3D_ZE) && !(t->c3d & C3D_ZRO))
         t2r_vram_wpix(t2r, zaddr, z, t->zbytes);
 
-    if (t->dither && (t->d.fmt != 2))
+    /* Blended pixels are not dithered (measured). */
+    if (t->dither && (t->d.fmt != 2) && !((t->acn & 0x400) && !(t->tex & TEX_TMM)))
         col = t2r_dither(col, t->d.fmt, t->dither, x, y);
     pix = ((t->c3d & C3D_P8) && (t->d.bytes == 1)) ? (col & 0xff) : t2r_pack(col, t->d.fmt);
     t2r_store(t2r, &t->d, addr, pix);
@@ -1698,7 +1778,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
             if (tex & TEX_TMM)
                 col = t2r_fade(col, dst, frac);
             else
-                col = t2r_blend(t2r, col, dst);
+                col = t2r_blend(t2r, col, dst, t->d.fmt);
         }
 
         if (zw) {
@@ -1708,7 +1788,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
                 AS_U32(vram[za & ~3U]) = z;
         }
         if (bytes == 2) {
-            if (t->dither)
+            if (t->dither && !((t->acn & 0x400) && !(t->tex & TEX_TMM)))
                 col = t2r_dither(col, t->d.fmt, t->dither, x, y);
             AS_U16(vram[a & ~1U]) = t2r_pack(col, t->d.fmt);
         } else
@@ -3704,7 +3784,7 @@ t2r_init(const device_t *info)
     svga_t *svga = &t2r->svga;
 
     t2r->timing = !!device_get_config_int("timing");
-    t2r->nomul  = device_get_config_int("nomul");
+    t2r->chipblend = device_get_config_int("chipblend");
     t2r->log3d  = device_get_config_int("log3d");
     if (t2r->log3d) {
         t2r->states   = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
@@ -3801,9 +3881,9 @@ static const device_config_t t2r_config[] = {
         .bios           = { { 0 } }
     },
     {
-        /* Authentic, but off by default: see t2r_blend(). */
-        .name           = "nomul",
-        .description    = "Black multiply blending (authentic, but hides scenery)",
+        /* Authentic, but off by default: see t2r_blend_chip(). */
+        .name           = "chipblend",
+        .description    = "Authentic 16-bit blending (darkens or hides scenery)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
