@@ -15,6 +15,8 @@
  *          LINE, ELINE, PLINE, host transfers), blending, the 3D engine
  *          (LINE_3D, TRIAN_3D, texture palettes), the display list processor
  *          (register and XY formats) and interrupts.
+ *          The 2D data cache and the layout of patterns follow the Windows 95
+ *          driver, version 1.061.142.
  *          Not implemented yet: bus master DMA, YUV conversion in the
  *          memory windows.
  *
@@ -189,6 +191,13 @@
 #define OPC_INV_TEX      0x0a
 #define OPC_LD_TPAL      0x0b
 
+/* The 2D data cache, filled through the XY window while no transfer runs. The
+   Windows driver uses it as two halves of 64 bytes. */
+#define CACHE_SIZE       128
+#define BUF_SEN(buf)     (((buf) >> 8) & 3)
+#define SEN_CACHE        3
+#define BUF_CS           0x20000000 /* XY window writes go to the texel cache */
+
 #define CMD_SOLID        0x00010000
 #define CMD_TRNSP        0x00020000
 #define CMD_STPLE        0x00080000 /* either stipple format */
@@ -249,6 +258,7 @@ typedef struct t2r_t {
     int           lpat_pos;
     int           lpat_scale;
     uint16_t      pal[16]; /* texture palette */
+    uint8_t       cache[CACHE_SIZE]; /* 2D data cache */
 
     /* Host transfer through the XY window. */
     int           xfer;     /* 0, OPC_RXFER or OPC_WXFER */
@@ -363,6 +373,8 @@ typedef struct t2r_draw_t {
     int      bytes;
     int      fmt;   /* DSIZE */
     int      blend;
+    int      cache; /* patterns come from the 2D data cache */
+    uint32_t pbase; /* address of the pattern XY0 points at */
     uint32_t pmask; /* bits of one pixel */
     uint32_t fore;
     uint32_t back;
@@ -423,6 +435,14 @@ t2r_draw_setup(const t2r_t *t2r, t2r_draw_t *d)
         d->sorg = r[DE_SORG] & 0x01fffff0;
         d->dorg = r[DE_DORG] & 0x01fffff0;
     }
+
+    /* In the cache XY0.x is a byte offset at every depth: the driver uses 0
+       and 64 for the two halves. */
+    d->cache = (BUF_SEN(d->buf) == SEN_CACHE);
+    if (d->cache)
+        d->pbase = REG_X(r[DE_XY0]) & (CACHE_SIZE - 1);
+    else
+        d->pbase = d->sorg + ((REG_Y(r[DE_XY0]) + d->sy_org) * (int) d->sptch) + ((REG_X(r[DE_XY0]) + d->sx_org) * d->bytes);
 }
 
 static __inline uint32_t
@@ -557,15 +577,39 @@ t2r_store(t2r_t *t2r, const t2r_draw_t *d, uint32_t addr, uint32_t src)
     t2r_vram_wpix(t2r, addr, res, d->bytes);
 }
 
-/* Bit of a screen locked 8x8 or 32x32 stipple, whose rows are packed like
-   those of any other stipple (assumed). */
+/* Bit of a stipple, counted from the pattern XY0 points at. */
+static __inline int
+t2r_stipple(const t2r_t *t2r, const t2r_draw_t *d, uint32_t bit)
+{
+    uint32_t addr = d->pbase + (bit >> 3);
+    uint8_t  val  = d->cache ? t2r->cache[addr & (CACHE_SIZE - 1)] : t2r_vram_r8(t2r, addr);
+
+    return (val >> (bit & 7)) & 1;
+}
+
+/* Bit number in a screen locked 8x8 or 32x32 stipple, whose rows are packed
+   like those of any other stipple. */
 static __inline uint32_t
 t2r_apat_bit(const t2r_draw_t *d, int apat, int x, int y)
 {
     int m    = (apat == 1) ? 7 : 31;
     int srow = ((apat == 1) && (d->cmd & CMD_STPLE_8)) ? 8 : 32;
 
-    return (d->sorg << 3) + ((y & m) * srow) + (x & m);
+    return ((y & m) * srow) + (x & m);
+}
+
+/* Pixel of a screen locked 8x8 or 32x32 colour pattern. */
+static __inline uint32_t
+t2r_apat_pixel(const t2r_t *t2r, const t2r_draw_t *d, int apat, int x, int y)
+{
+    int m = (apat == 1) ? 7 : 31;
+
+    x &= m;
+    /* The Windows driver swaps the halves of each row of its 8x8 patterns at
+       16 bpp, and only there, so the chip must read them that way round. */
+    if ((apat == 1) && (d->bytes == 2))
+        x ^= 4;
+    return t2r_vram_rpix(t2r, d->pbase + ((y & m) * d->sptch) + (x * d->bytes), d->bytes);
 }
 
 /* One pixel at screen position x, y stored at addr. Returns 0 if the command
@@ -609,7 +653,6 @@ t2r_bitblt(t2r_t *t2r)
     int        xs;
     int        ys;
     int        adj;
-    uint32_t   sbit;
     uint32_t   srow;
 
     t2r_draw_setup(t2r, &d);
@@ -618,14 +661,12 @@ t2r_bitblt(t2r_t *t2r)
     if (d.cmd & CMD_STPLE)
         dir = 0;
     apat = CMD_APAT(d.cmd);
-    apat = (apat == 1) ? 7 : ((apat == 2) ? 31 : 0);
     xs   = (dir & 2) ? -1 : 1;
     ys   = (dir & 1) ? -1 : 1;
     adj  = (dir & 2) ? (d.bytes - 1) : 0;
 
     /* Stipple rows follow each other without gaps, padded to 32 or 8 bits;
        the source pitch only finds the first one. */
-    sbit = (d.sorg + ((sy + d.sy_org) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes)) << 3;
     srow = (d.cmd & CMD_STPLE_8) ? ((w + 7) & ~7) : ((w + 31) & ~31);
 
     /* Fast path: the plain fills that clear the screen and draw windows. */
@@ -671,11 +712,11 @@ t2r_bitblt(t2r_t *t2r)
                 uint32_t bit;
 
                 if (apat)
-                    bit = t2r_apat_bit(&d, CMD_APAT(d.cmd), x, y);
+                    bit = t2r_apat_bit(&d, apat, x, y);
                 else
-                    bit = sbit + (j * srow) + i;
+                    bit = (j * srow) + i;
                 /* Transparency overrides solid. */
-                if (t2r_vram_r8(t2r, bit >> 3) & (1 << (bit & 7)))
+                if (t2r_stipple(t2r, &d, bit))
                     src = d.fore;
                 else if (d.cmd & CMD_TRNSP)
                     continue;
@@ -684,7 +725,7 @@ t2r_bitblt(t2r_t *t2r)
             } else if (d.cmd & CMD_SOLID)
                 src = d.fore;
             else if (apat)
-                src = t2r_vram_rpix(t2r, d.sorg + ((y & apat) * d.sptch) + ((x & apat) * d.bytes), d.bytes);
+                src = t2r_apat_pixel(t2r, &d, apat, x, y);
             else
                 src = t2r_vram_rpix(t2r, saddr + (i * xs * d.bytes), d.bytes);
 
@@ -878,6 +919,20 @@ t2r_xfer_write(t2r_t *t2r, uint32_t val)
             x               = REG_X(t2r->de[DE_XY1]);
             y++;
         }
+    }
+}
+
+/* Outside a transfer, what is written to the XY window stays in the cache. */
+static void
+t2r_cache_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    int hdf = (t2r->de[DE_CMD] >> 28) & 7;
+
+    val  = t2r_hdf(val, hdf);
+    mask = t2r_hdf(mask, hdf);
+    for (int i = 0; i < 4; i++) {
+        if (mask & (0xffU << (i << 3)))
+            t2r->cache[((addr & ~3) + i) & (CACHE_SIZE - 1)] = val >> (i << 3);
     }
 }
 
@@ -1437,9 +1492,7 @@ t2r_base_colour(const t2r_t *t2r, const t2r_tri_t *t, int x, int y, uint32_t *co
 
     *col = t2r->de[DE_FORE];
     if ((t->d.cmd & CMD_STPLE) && apat) {
-        uint32_t bit = t2r_apat_bit(&t->d, apat, x, y);
-
-        if (!(t2r_vram_r8(t2r, bit >> 3) & (1 << (bit & 7)))) {
+        if (!t2r_stipple(t2r, &t->d, t2r_apat_bit(&t->d, apat, x, y))) {
             if (t->d.cmd & CMD_TRNSP)
                 return 0;
             *col = t2r->de[DE_BACK];
@@ -2432,6 +2485,8 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
                     t2r->xfer_bytes = 0;
                     t2r_xfer_write(t2r, dw);
                 }
+            } else if (!(t2r->de[DE_BUF_CTRL] & BUF_CS)) {
+                t2r_cache_write(t2r, addr, val << shift, mask);
             }
             break;
 
