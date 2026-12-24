@@ -974,11 +974,12 @@ t2r_xfer_read(t2r_t *t2r)
 /* 3D drawing engine                                                  */
 /*                                                                    */
 /* From the original (Series 3) text of the manual; none of this has  */
-/* been compared with a real card yet. Assumed where the manual is    */
-/* silent: pixels are sampled at integer coordinates with the         */
-/* top-left rule, W is 1/w, bilinear samples are centred on texels,   */
-/* each mipmap has half the pitch of the one before, dithering is an  */
-/* ordered Bayer matrix, and products are divided by 255.             */
+/* been compared with a real card yet. Where the manual is silent it  */
+/* follows GPLGPU, the open rewrite of the later chip by one of its   */
+/* designers (github.com/asicguy/gplgpu; behaviour only, no code):    */
+/* pixels at integer coordinates, edges, texel positions, map choice, */
+/* the dither matrix and rounding. W is 1/w. Assumed: each mipmap has */
+/* half the pitch of the one before.                                  */
 /* ------------------------------------------------------------------ */
 #define DE_ZPTCH         (0x03c >> 2)
 #define DE_ZORG          (0x100 >> 2)
@@ -1072,10 +1073,33 @@ t2r_cmp(int op, uint32_t a, uint32_t b)
     }
 }
 
+/* Interpolated colours lose their fraction. The nudge keeps a constant
+   colour constant in floating point. */
 static __inline uint32_t
 t2r_clamp8(double v)
 {
-    return (v <= 0.0) ? 0 : ((v >= 255.0) ? 255 : (uint32_t) (v + 0.5));
+    v += 1.0 / 1024.0;
+    return (v <= 0.0) ? 0 : ((v >= 255.0) ? 255 : (uint32_t) v);
+}
+
+/* The multipliers of the pixel pipeline keep the high byte of the product and
+   round on the bit below, so 255 * 255 gives 254. */
+static __inline uint32_t
+t2r_mul8(uint32_t a, uint32_t b)
+{
+    uint32_t p = a * b;
+
+    return (p >> 8) + ((p >> 7) & 1);
+}
+
+static __inline uint32_t
+t2r_lerp8(uint32_t a, uint32_t b, uint32_t f)
+{
+    uint32_t p = a * f;
+    uint32_t q = b * (255 - f);
+    uint32_t v = (p >> 8) + (q >> 8) + (((p | q) >> 7) & 1);
+
+    return (v > 255) ? 255 : v;
 }
 
 static uint32_t
@@ -1156,10 +1180,10 @@ t2r_sample(const t2r_t *t2r, const t2r_tri_t *t, int lod, double u, double v)
         u = v = 0.0;
 
     if (t->tex & TEX_NM)
-        return t2r_texel(t2r, t, lod, (int) floor(u), (int) floor(v));
+        return t2r_texel(t2r, t, lod, (int) floor(u + 0.5), (int) floor(v + 0.5));
 
-    iu = (int) floor((u - 0.5) * 256.0);
-    iv = (int) floor((v - 0.5) * 256.0);
+    iu = (int) floor(u * 256.0);
+    iv = (int) floor(v * 256.0);
     fu = iu & 0xff;
     fv = iv & 0xff;
     iu >>= 8;
@@ -1193,7 +1217,8 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
         uint32_t texel;
         double   u   = v[VU];
         double   w   = v[VV];
-        int      lod = 0;
+        int      lod  = 0;
+        double   step = 1.0;
 
         if (t->tex & TEX_PM) {
             double q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
@@ -1202,38 +1227,43 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
             w *= q;
             if (t->tex & TEX_MM) {
                 /* Texels per pixel, from the quotient rule. */
-                double ux = (t->dx[VU] - (u * t->dx[VW])) * q;
-                double vx = (t->dx[VV] - (w * t->dx[VW])) * q;
-                double uy = (t->dy[VU] - (u * t->dy[VW])) * q;
-                double vy = (t->dy[VV] - (w * t->dy[VW])) * q;
-                double a  = (ux * ux) + (vx * vx);
-                double b  = (uy * uy) + (vy * vy);
+                double ux = fabs((t->dx[VU] - (u * t->dx[VW])) * q);
+                double vx = fabs((t->dx[VV] - (w * t->dx[VW])) * q);
+                double uy = fabs((t->dy[VU] - (u * t->dy[VW])) * q);
+                double vy = fabs((t->dy[VV] - (w * t->dy[VW])) * q);
 
-                *tri_frac = 0.5 * log2((a > b) ? a : b);
+                step = MAX(MAX(ux, vx), MAX(uy, vy));
             }
-        } else if (t->tex & TEX_MM) {
-            double a = (t->dx[VU] * t->dx[VU]) + (t->dx[VV] * t->dx[VV]);
-            double b = (t->dy[VU] * t->dy[VU]) + (t->dy[VV] * t->dy[VV]);
-
-            *tri_frac = 0.5 * log2((a > b) ? a : b);
-        }
+        } else if (t->tex & TEX_MM)
+            step = MAX(MAX(fabs(t->dx[VU]), fabs(t->dx[VV])), MAX(fabs(t->dy[VU]), fabs(t->dy[VV])));
         if (t->tex & TEX_MM) {
-            double l = *tri_frac;
+            /* The map changes at 1.5 texels per pixel, 3, 6 and so on. The
+               second pass of a trilinear triangle draws the other of the two
+               nearest maps, faded by a linear fraction. */
+            int    lo = 0;
+            double part;
 
-            if (!(l > 0.0))
-                l = 0.0;
-            if (l > (double) t->mmn)
-                l = t->mmn;
-            lod       = (int) l;
-            *tri_frac = l - lod;
-            /* The second pass of a trilinear triangle draws the next level. */
-            if ((t->tex & TEX_TMM) && (lod < t->mmn))
-                lod++;
+            while ((lo < t->mmn) && (step >= 2.0)) {
+                step *= 0.5;
+                lo++;
+            }
+            part = step - 1.0;
+            if ((part < 0.0) || (lo >= t->mmn))
+                part = 0.0;
+            if (part > 1.0)
+                part = 1.0;
+            lod = (part >= 0.5) ? (lo + 1) : lo;
+            if (t->tex & TEX_TMM) {
+                *tri_frac = (part >= 0.5) ? (1.0 - part) : part;
+                lod       = (part >= 0.5) ? lo : (lo + 1);
+                if (lod > t->mmn)
+                    lod = t->mmn;
+            }
         }
 
         if ((t->c3d & C3D_P8) && (t->fmt == 0x0d)) {
-            int iu = (fabs(u) < 1048576.0) ? (int) floor(u) : 0;
-            int iv = (fabs(w) < 1048576.0) ? (int) floor(w) : 0;
+            int iu = (fabs(u) < 1048576.0) ? (int) floor(u + 0.5) : 0;
+            int iv = (fabs(w) < 1048576.0) ? (int) floor(w + 0.5) : 0;
 
             iu &= (1 << t->wlog) - 1;
             iv &= (1 << t->hlog) - 1;
@@ -1243,7 +1273,7 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
         texel = t2r_sample(t2r, t, lod, u, w);
 
         if (!(t->acn & 0x01000000))
-            alpha = (t->acn & 0x02000000) ? ((((texel >> 24) * alpha) + 127) / 255) : (texel >> 24);
+            alpha = (t->acn & 0x02000000) ? t2r_mul8(texel >> 24, alpha) : (texel >> 24);
         else if (t->acn & 0x02000000)
             alpha = 0;
 
@@ -1251,14 +1281,14 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
             uint32_t m = 0;
 
             for (int i = 0; i < 24; i += 8)
-                m |= ((((((texel >> i) & 0xff) * ((col >> i) & 0xff)) + 127) / 255) << i);
+                m |= t2r_mul8((texel >> i) & 0xff, (col >> i) & 0xff) << i;
             col = m;
         } else if (t->acn & 0x04000000) {
             uint32_t ta = texel >> 24;
             uint32_t m  = 0;
 
             for (int i = 0; i < 24; i += 8)
-                m |= (((((texel >> i) & 0xff) * ta) + (((col >> i) & 0xff) * (255 - ta)) + 127) / 255) << i;
+                m |= t2r_lerp8((texel >> i) & 0xff, (col >> i) & 0xff, ta) << i;
             col = m;
         } else
             col = texel & 0xffffff;
@@ -1285,7 +1315,7 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
             if ((i == 24) && !(t->c3d & C3D_AMSK))
                 m |= col & 0xff000000;
             else
-                m |= ((((((col >> i) & 0xff) * f) + (((t->fog >> i) & 0xff) * (255 - f))) + 127) / 255) << i;
+                m |= t2r_lerp8((col >> i) & 0xff, (t->fog >> i) & 0xff, f) << i;
         }
         col = m;
     }
@@ -1316,8 +1346,13 @@ t2r_dither(uint32_t col, int fmt, int mode, int x, int y)
         int      shift = 16 - (i << 3);
         uint32_t v     = (col >> shift) & 0xff;
 
-        v += (th << (8 - keep[fmt][i])) >> (mode << 1);
-        out |= ((v > 255) ? 255 : v) << shift;
+        /* One step up where the lost bits exceed the threshold. */
+        int      lost = 8 - keep[fmt][i];
+        uint32_t frac = v & ((1 << lost) - 1);
+
+        if ((frac << 8) > ((uint32_t) th << (lost + 8 - (mode << 1))))
+            v = ((v + (1 << lost)) > 255) ? 255 : (v + (1 << lost));
+        out |= v << shift;
     }
     return out;
 }
