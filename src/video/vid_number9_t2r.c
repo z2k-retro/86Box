@@ -294,6 +294,12 @@ typedef struct t2r_t {
     int           log3d;
     int           nstates;
     struct t2r_state_t *states;
+    int                 ntextures;
+    int                 tex_cur;   /* the one drawn last, -1: look again */
+    uint32_t            tex_key[3];
+    uint32_t            tex_order; /* textured triangles so far */
+    struct t2r_texlog_t *textures;
+    uint32_t            polls[3][2]; /* FLOW, BUSY, DL_ADR read idle and busy */
 
     void         *i2c;
     void         *ddc;
@@ -1894,6 +1900,142 @@ t2r_log_state(t2r_t *t2r, const t2r_tri_t *t, const t2r_vert_t *p, uint32_t pixe
     t2r->states[i].pixels += pixels;
 }
 
+/* The log also keeps a small picture of every texture as it was in memory when
+   a triangle used it. */
+#define MAX_TEXTURES 1024
+#define THUMB        64
+#define THUMB_COLS   32
+
+typedef struct t2r_texlog_t {
+    uint32_t key[3]; /* LOD0, TEX_CTRL format and size, SPTCH */
+    uint32_t hash;
+    uint32_t acn;
+    uint32_t first;
+    uint32_t last;
+    uint32_t tris;
+    uint64_t pixels;
+    int      x;
+    int      y;
+    uint32_t thumb[THUMB * THUMB];
+} t2r_texlog_t;
+
+static void
+t2r_log_texture(t2r_t *t2r, const t2r_tri_t *t, const t2r_vert_t *p, uint32_t pixels)
+{
+    uint32_t      key[3] = { t->lod[0], t->tex & 0x1fff0000, t->tptch };
+    t2r_texlog_t *n;
+
+    if (!(t->tex & TEX_TM))
+        return;
+    t2r->tex_order++;
+    if ((t2r->tex_cur < 0) || memcmp(key, t2r->tex_key, sizeof(key))) {
+        uint32_t  hash = 2166136261u;
+        t2r_tri_t m    = *t;
+        int       w    = 1 << t->wlog;
+        int       h    = 1 << t->hlog;
+        int       i;
+
+        m.tex &= ~(TEX_MIRX | TEX_MIRY);
+        memcpy(t2r->tex_key, key, sizeof(key));
+        for (int v = 0; v < h; v += 4)
+            for (int u = v & 3; u < w; u++)
+                hash = (hash ^ t2r_texel(t2r, &m, 0, u, v)) * 16777619u;
+        for (i = t2r->ntextures - 1; i >= 0; i--) {
+            if ((t2r->textures[i].hash == hash) && !memcmp(t2r->textures[i].key, key, sizeof(key)))
+                break;
+        }
+        if (i < 0) {
+            if (t2r->ntextures >= MAX_TEXTURES) {
+                t2r->tex_cur = -1;
+                return;
+            }
+            i = t2r->ntextures++;
+            n = &t2r->textures[i];
+            memset(n, 0x00, sizeof(t2r_texlog_t));
+            memcpy(n->key, key, sizeof(key));
+            n->hash  = hash;
+            n->acn   = t->acn;
+            n->first = t2r->tex_order;
+            n->x     = (int) p[0].x;
+            n->y     = (int) p[0].y;
+            for (int v = 0; v < THUMB; v++)
+                for (int u = 0; u < THUMB; u++)
+                    n->thumb[(v * THUMB) + u] = t2r_texel(t2r, &m, 0, (u * w) / THUMB, (v * h) / THUMB);
+        }
+        t2r->tex_cur = i;
+    }
+    n       = &t2r->textures[t2r->tex_cur];
+    n->last = t2r->tex_order;
+    n->tris++;
+    n->pixels += pixels;
+}
+
+/* A list of the textures, and one bitmap with all the small pictures. */
+static void
+t2r_write_textures(const t2r_t *t2r)
+{
+    char     fn[2048];
+    FILE    *fp;
+    int      rows = (t2r->ntextures + THUMB_COLS - 1) / THUMB_COLS;
+    int      wid  = THUMB_COLS * THUMB;
+    int      hgt  = rows * THUMB;
+    uint32_t size = 54 + (wid * 3 * hgt);
+    uint8_t  hdr[54] = { 'B', 'M' };
+    uint8_t  line[THUMB_COLS * THUMB * 3];
+
+    if (!t2r->ntextures)
+        return;
+    path_append_filename(fn, usr_path, "revolution3d-textures.txt");
+    fp = plat_fopen(fn, "wt");
+    if (fp != NULL) {
+        fprintf(fp, "Pictures are numbered from the top left, %i to a row.\n", THUMB_COLS);
+        fprintf(fp, "  no row col LOD0     format+size pitch hash     ACNTRL      first       last  triangles     pixels  at x,y  average ARGB\n");
+        for (int i = 0; i < t2r->ntextures; i++) {
+            const t2r_texlog_t *n      = &t2r->textures[i];
+            uint32_t            sum[4] = { 0, 0, 0, 0 };
+
+            for (int k = 0; k < (THUMB * THUMB); k++)
+                for (int c = 0; c < 4; c++)
+                    sum[c] += (n->thumb[k] >> (c << 3)) & 0xff;
+            fprintf(fp, "%4i %3i %3i %08X %08X %6u %08X %08X %10u %10u %10u %10" PRIu64 "  %i,%i  %02X%02X%02X%02X\n",
+                    i, i / THUMB_COLS, i % THUMB_COLS, n->key[0], n->key[1], n->key[2], n->hash, n->acn, n->first, n->last, n->tris, n->pixels, n->x, n->y,
+                    sum[3] / (THUMB * THUMB), sum[2] / (THUMB * THUMB), sum[1] / (THUMB * THUMB), sum[0] / (THUMB * THUMB));
+        }
+        fclose(fp);
+    }
+
+    for (int i = 0; i < 4; i++) {
+        hdr[2 + i]  = size >> (i << 3);
+        hdr[18 + i] = wid >> (i << 3);
+        hdr[22 + i] = hgt >> (i << 3);
+    }
+    hdr[10] = 54;
+    hdr[14] = 40;
+    hdr[26] = 1;
+    hdr[28] = 24;
+    path_append_filename(fn, usr_path, "revolution3d-textures.bmp");
+    fp = plat_fopen(fn, "wb");
+    if (fp == NULL)
+        return;
+    fwrite(hdr, 1, sizeof(hdr), fp);
+    for (int y = hgt - 1; y >= 0; y--) {
+        memset(line, 0x00, sizeof(line));
+        for (int x = 0; x < wid; x++) {
+            int i = ((y / THUMB) * THUMB_COLS) + (x / THUMB);
+
+            if (i < t2r->ntextures) {
+                uint32_t c = t2r->textures[i].thumb[((y % THUMB) * THUMB) + (x % THUMB)];
+
+                line[x * 3]       = c & 0xff;
+                line[(x * 3) + 1] = (c >> 8) & 0xff;
+                line[(x * 3) + 2] = (c >> 16) & 0xff;
+            }
+        }
+        fwrite(line, 1, sizeof(line), fp);
+    }
+    fclose(fp);
+}
+
 static void
 t2r_write_states(t2r_t *t2r)
 {
@@ -1914,7 +2056,10 @@ t2r_write_states(t2r_t *t2r)
             fprintf(fp, "%08X ", n->key[k]);
         fprintf(fp, "%9u %10" PRIu64 "  %08X %08X %g %g\n", n->tris, n->pixels, n->argb, n->spec, n->z, n->w);
     }
+    fprintf(fp, "Setting %i. Status reads, idle/busy: FLOW %u/%u, BUSY %u/%u, list waiting %u/%u\n", t2r->timing,
+            t2r->polls[0][0], t2r->polls[0][1], t2r->polls[1][0], t2r->polls[1][1], t2r->polls[2][0], t2r->polls[2][1]);
     fclose(fp);
+    t2r_write_textures(t2r);
 }
 
 static void
@@ -2080,8 +2225,10 @@ t2r_trian(t2r_t *t2r)
     }
 
     t2r->work += T2R_TIME_TRI > (pixels * T2R_TIME_PIXEL) ? T2R_TIME_TRI : (pixels * T2R_TIME_PIXEL);
-    if (t2r->log3d)
+    if (t2r->log3d) {
         t2r_log_state(t2r, &t, p, pixels);
+        t2r_log_texture(t2r, &t, p, pixels);
+    }
 }
 
 static void
@@ -2268,6 +2415,7 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
     if (t2r->dl_running)
         return;
     t2r->dl_running = 1;
+    t2r->tex_cur    = -1; /* memory may have changed since the last list */
 
     for (int n = 0; (t2r->dl_cur != end) && (n < (VRAM_SIZE >> 4)); n++) {
         uint32_t iw[4];
@@ -2308,10 +2456,11 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
 /* Register blocks                                                    */
 /* ------------------------------------------------------------------ */
 static uint32_t
-t2r_de_read(const t2r_t *t2r, uint32_t addr)
+t2r_de_read(t2r_t *t2r, uint32_t addr)
 {
     int      reg = (addr & 0x1fc) >> 2;
     uint32_t cmd = t2r->de[DE_CMD];
+    int      busy;
 
     if (reg == (0x1f8 >> 2))
         reg = DE_DL_ADR;
@@ -2320,9 +2469,14 @@ t2r_de_read(const t2r_t *t2r, uint32_t addr)
 
     switch (reg) {
         case DE_FLOW:
+            t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
             return (t2r->xfer ? 0x09 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
         case DE_BUSY:
-            return t2r->timing && (tsc < t2r->list_start);
+            /* Not ready for a new command: because one waits already, or, in
+               the strict setting, as long as anything is being drawn. */
+            busy = t2r->timing && (tsc < ((t2r->timing == 2) ? t2r->busy_until : t2r->list_start));
+            t2r->polls[1][busy]++;
+            return busy;
         case DE_CMD_3D:
             return cmd;
         case DE_CMD_OPC:
@@ -2341,7 +2495,9 @@ t2r_de_read(const t2r_t *t2r, uint32_t addr)
             return t2r->de[reg - DE_CP0 + DE_XY0];
         case DE_DL_ADR:
             /* Bit 30: one list runs and another waits. */
-            return (t2r->de[DE_DL_ADR] & ~0x40000000) | ((t2r->timing && (tsc < t2r->list_start)) ? 0x40000000 : 0);
+            busy = t2r->timing && (tsc < t2r->list_start);
+            t2r->polls[2][busy]++;
+            return (t2r->de[DE_DL_ADR] & ~0x40000000) | (busy ? 0x40000000 : 0);
         case DE_DL_CNTRL:
             /* Only the status bits read back; bit 10 is "stopped". */
             if (t2r_busy(t2r))
@@ -3542,8 +3698,11 @@ t2r_init(const device_t *info)
 
     t2r->timing = device_get_config_int("timing");
     t2r->log3d  = device_get_config_int("log3d");
-    if (t2r->log3d)
-        t2r->states = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
+    if (t2r->log3d) {
+        t2r->states   = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
+        t2r->textures = (t2r_texlog_t *) calloc(MAX_TEXTURES, sizeof(t2r_texlog_t));
+        t2r->tex_cur  = -1;
+    }
     t2r_make_luts();
 
     rom_init(&t2r->bios_rom, ROM_REVOLUTION3D, 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
@@ -3595,6 +3754,7 @@ t2r_close(void *priv)
     i2c_gpio_close(t2r->i2c);
     t2r_write_states(t2r);
     free(t2r->states);
+    free(t2r->textures);
     svga_close(&t2r->svga);
     free(t2r);
 }
@@ -3619,18 +3779,23 @@ t2r_force_redraw(void *priv)
 static const device_config_t t2r_config[] = {
     {
         .name           = "timing",
-        .description    = "3D speed of the real card",
-        .type           = CONFIG_BINARY,
+        .description    = "3D speed",
+        .type           = CONFIG_SELECTION,
         .default_string = NULL,
         .default_int    = 1,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = { { 0 } },
+        .selection      = {
+            { .description = "As fast as possible",                 .value = 0 },
+            { .description = "Real card",                           .value = 1 },
+            { .description = "Real card, strict busy signal (test)", .value = 2 },
+            { .description = ""                                                }
+        },
         .bios           = { { 0 } }
     },
     {
         .name           = "log3d",
-        .description    = "Log 3D drawing modes",
+        .description    = "Log 3D drawing modes and textures",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
