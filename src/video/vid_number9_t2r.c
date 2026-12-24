@@ -567,8 +567,11 @@ t2r_blend(const t2r_t *t2r, uint32_t src, uint32_t dst)
     uint32_t out = 0;
 
     /* On videos of real boards everything drawn as source times screen, with a
-       factor of zero for the screen itself, is black: light maps, the sky of
-       3DMark 99's race. Why is not known, so this is an option. */
+       factor of zero for the screen itself, is black: the sky of 3DMark 99's
+       race and the walls of its first person test, for example. With this
+       option both look as they do there. Why the chip does it is not known,
+       and the manual describes the mode as working, so programs get what they
+       meant to draw unless the option is on. */
     if (t2r->nomul && ((acn & 0x77) == 0x02))
         return src & 0xff000000;
 
@@ -3798,8 +3801,9 @@ static const device_config_t t2r_config[] = {
         .bios           = { { 0 } }
     },
     {
+        /* Authentic, but off by default: see t2r_blend(). */
         .name           = "nomul",
-        .description    = "Black multiply blending, as seen on real cards (test)",
+        .description    = "Black multiply blending (authentic, but hides scenery)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
