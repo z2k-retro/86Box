@@ -291,6 +291,7 @@ typedef struct t2r_t {
     uint64_t      busy_until; /* end of everything started so far */
     uint64_t      list_start; /* when the last display list gets its turn */
 
+    int           nomul;    /* multiplying with the screen gives black */
     int           log3d;
     int           nstates;
     struct t2r_state_t *states;
@@ -564,6 +565,12 @@ t2r_blend(const t2r_t *t2r, uint32_t src, uint32_t dst)
     uint32_t as  = src >> 24;
     uint32_t ad  = dst >> 24;
     uint32_t out = 0;
+
+    /* On videos of real boards everything drawn as source times screen, with a
+       factor of zero for the screen itself, is black: light maps, the sky of
+       3DMark 99's race. Why is not known, so this is an option. */
+    if (t2r->nomul && ((acn & 0x77) == 0x02))
+        return src & 0xff000000;
 
     /* Constant alphas, of which the low three bits do not count. */
     if (acn & 0x100) {
@@ -1262,27 +1269,25 @@ t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri
     } else if (t->tex & TEX_MM)
         step = MAX(MAX(fabs(t->dx[VU]), fabs(t->dx[VV])), MAX(fabs(t->dy[VU]), fabs(t->dy[VV])));
     if (t->tex & TEX_MM) {
-        /* The map changes at 1.5 texels per pixel, 3, 6 and so on. The
-           second pass of a trilinear triangle draws the other of the two
-           nearest maps, faded by a linear fraction. */
-        int    lo = 0;
+        /* The map changes at 2 texels per pixel, 4, 8 and so on. A video of a
+           real board shows this: at exactly 2 it wavers between two maps from
+           one column to the next. We stay with the larger one there. The
+           second pass of a trilinear triangle fades in the next map. */
         double part;
 
-        while ((lo < t->mmn) && (step >= 2.0)) {
+        while ((lod < t->mmn) && (step > 2.0001)) {
             step *= 0.5;
-            lo++;
+            lod++;
         }
-        part = step - 1.0;
-        if ((part < 0.0) || (lo >= t->mmn))
-            part = 0.0;
-        if (part > 1.0)
-            part = 1.0;
-        lod = (part >= 0.5) ? (lo + 1) : lo;
         if (t->tex & TEX_TMM) {
-            *tri_frac = (part >= 0.5) ? (1.0 - part) : part;
-            lod       = (part >= 0.5) ? lo : (lo + 1);
-            if (lod > t->mmn)
-                lod = t->mmn;
+            part = (lod < t->mmn) ? (step - 1.0) : 0.0;
+            if (part < 0.0)
+                part = 0.0;
+            if (part > 1.0)
+                part = 1.0;
+            *tri_frac = part;
+            if (lod < t->mmn)
+                lod++;
         }
     }
 
@@ -2472,9 +2477,8 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
             return (t2r->xfer ? 0x09 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
         case DE_BUSY:
-            /* Not ready for a new command: because one waits already, or, in
-               the strict setting, as long as anything is being drawn. */
-            busy = t2r->timing && (tsc < ((t2r->timing == 2) ? t2r->busy_until : t2r->list_start));
+            /* Not ready for a new command, because one waits already. */
+            busy = t2r->timing && (tsc < t2r->list_start);
             t2r->polls[1][busy]++;
             return busy;
         case DE_CMD_3D:
@@ -3696,7 +3700,8 @@ t2r_init(const device_t *info)
     t2r_t  *t2r  = (t2r_t *) calloc(1, sizeof(t2r_t));
     svga_t *svga = &t2r->svga;
 
-    t2r->timing = device_get_config_int("timing");
+    t2r->timing = !!device_get_config_int("timing");
+    t2r->nomul  = device_get_config_int("nomul");
     t2r->log3d  = device_get_config_int("log3d");
     if (t2r->log3d) {
         t2r->states   = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
@@ -3786,11 +3791,21 @@ static const device_config_t t2r_config[] = {
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "As fast as possible",                 .value = 0 },
-            { .description = "Real card",                           .value = 1 },
-            { .description = "Real card, strict busy signal (test)", .value = 2 },
-            { .description = ""                                                }
+            { .description = "As fast as possible", .value = 0 },
+            { .description = "Real card",           .value = 1 },
+            { .description = ""                                  }
         },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "nomul",
+        .description    = "Black multiply blending, as seen on real cards (test)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     {
