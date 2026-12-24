@@ -442,7 +442,7 @@ t2r_draw_setup(const t2r_t *t2r, t2r_draw_t *d)
     if (d->cache)
         d->pbase = REG_X(r[DE_XY0]) & (CACHE_SIZE - 1);
     else
-        d->pbase = d->sorg + ((REG_Y(r[DE_XY0]) + d->sy_org) * (int) d->sptch) + ((REG_X(r[DE_XY0]) + d->sx_org) * d->bytes);
+        d->pbase = d->sorg + ((uint32_t) (REG_Y(r[DE_XY0]) + d->sy_org) * d->sptch) + ((REG_X(r[DE_XY0]) + d->sx_org) * d->bytes);
 }
 
 static __inline uint32_t
@@ -612,8 +612,8 @@ t2r_apat_pixel(const t2r_t *t2r, const t2r_draw_t *d, int apat, int x, int y)
     return t2r_vram_rpix(t2r, d->pbase + ((y & m) * d->sptch) + (x * d->bytes), d->bytes);
 }
 
-/* One pixel at screen position x, y stored at addr. Returns 0 if the command
-   has to stop at the clip boundary. */
+/* One pixel at screen position x, y stored at addr. Returns 0 if it was
+   clipped. */
 static __inline int
 t2r_pixel(t2r_t *t2r, const t2r_draw_t *d, int x, int y, uint32_t addr, uint32_t src)
 {
@@ -622,7 +622,7 @@ t2r_pixel(t2r_t *t2r, const t2r_draw_t *d, int x, int y, uint32_t addr, uint32_t
 
         if (inside == (d->clip == 3)) {
             t2r->clipped = 1;
-            return !(d->cmd & CMD_CSTOP);
+            return 0;
         }
     }
 
@@ -729,8 +729,10 @@ t2r_bitblt(t2r_t *t2r)
             else
                 src = t2r_vram_rpix(t2r, saddr + (i * xs * d.bytes), d.bytes);
 
-            if (!t2r_pixel(t2r, &d, x, y, daddr + (i * xs * d.bytes), src))
-                goto done;
+            /* CSTOP only saves the chip time here: the Windows driver sets it
+               for text, and relies on glyphs that start outside the clip
+               rectangle being drawn where they are inside. */
+            t2r_pixel(t2r, &d, x, y, daddr + (i * xs * d.bytes), src);
         }
     }
 
@@ -773,6 +775,7 @@ t2r_line(t2r_t *t2r, int opc)
     int        inc_major;
     int        ymajor;
     int        count;
+    int        entered = 0;
 
     t2r_draw_setup(t2r, &d);
 
@@ -812,8 +815,13 @@ t2r_line(t2r_t *t2r, int opc)
             src  = d.back;
             draw = !(d.cmd & CMD_TRNSP);
         }
-        if (draw && !t2r_pixel(t2r, &d, x, y, t2r_dest(&d, x, y), src))
-            break;
+        if (draw) {
+            /* Assumed: a line that starts outside may still come in. */
+            if (t2r_pixel(t2r, &d, x, y, t2r_dest(&d, x, y), src))
+                entered = 1;
+            else if (entered && (d.cmd & CMD_CSTOP))
+                break;
+        }
 
         err += inc_minor;
         if ((err > 0) || (!err && (sx > 0))) {
@@ -1344,7 +1352,7 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
 
         if (inside == (t->d.clip == 3)) {
             t2r->clipped = 1;
-            return !(t->d.cmd & CMD_CSTOP);
+            return 0;
         }
     }
 
@@ -1659,10 +1667,8 @@ t2r_trian(t2r_t *t2r)
             for (int x = xmin; x <= xmax; x++) {
                 uint32_t base;
 
-                if (t2r_base_colour(t2r, &t, x, y, &base)) {
-                    if (!t2r_pixel_3d(t2r, &t, x, y, v, zline + (dzdx * (x - xs)), base))
-                        return;
-                }
+                if (t2r_base_colour(t2r, &t, x, y, &base))
+                    t2r_pixel_3d(t2r, &t, x, y, v, zline + (dzdx * (x - xs)), base);
                 for (int i = 0; i < NVALS; i++)
                     v[i] += t.dx[i];
             }
@@ -1686,6 +1692,7 @@ t2r_line_3d(t2r_t *t2r)
     int        sy;
     int        major;
     int        err;
+    int        entered = 0;
     int64_t    z64;
 
     t2r_setup_3d(t2r, &t);
@@ -1732,7 +1739,9 @@ t2r_line_3d(t2r_t *t2r)
         if (draw) {
             for (int k = 0; k < NVALS; k++)
                 v[k] = a.v[k] + ((b.v[k] - a.v[k]) * f);
-            if (!t2r_pixel_3d(t2r, &t, x0, y0, v, z64, base))
+            if (t2r_pixel_3d(t2r, &t, x0, y0, v, z64, base))
+                entered = 1;
+            else if (entered && (t.d.cmd & CMD_CSTOP))
                 return;
         }
         t.c3d = c3d;
