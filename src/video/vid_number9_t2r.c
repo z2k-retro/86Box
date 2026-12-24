@@ -54,6 +54,7 @@
  *
  *          Copyright 2026 Z2k Retro.
  */
+#include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -69,6 +70,8 @@
 #include <86box/io.h>
 #include <86box/mem.h>
 #include <86box/pci.h>
+#include <86box/path.h>
+#include <86box/plat.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 #include <86box/rom.h>
@@ -191,6 +194,14 @@
 #define OPC_INV_TEX      0x0a
 #define OPC_LD_TPAL      0x0b
 
+/* Measured by benchmarks on a real board (Final Reality, 3DMark 99): 24.6 to
+   25.1 Mpixel/s of textured pixels, 184000 triangles of 25 pixels a second.
+   Fills run at 774 MB/s; copies are assumed to take twice as long. */
+#define T2R_TIME_PIXEL   0.040
+#define T2R_TIME_TRI     5.4
+#define T2R_TIME_FILL    (1.0 / 774.0)
+#define T2R_TIME_CMD     0.3
+
 /* The 2D data cache, filled through the XY window while no transfer runs. The
    Windows driver uses it as two halves of 64 bytes. */
 #define CACHE_SIZE       128
@@ -272,6 +283,17 @@ typedef struct t2r_t {
     uint32_t      dl_cur;
     int           dl_running;
     int           dl_used;
+
+    /* Timing: a real board needs a while for what is drawn here at once. */
+    int           timing;
+    int           slow_path;  /* for comparisons */
+    double        work;       /* us taken by the commands since the last look */
+    uint64_t      busy_until; /* end of everything started so far */
+    uint64_t      list_start; /* when the last display list gets its turn */
+
+    int           log3d;
+    int           nstates;
+    struct t2r_state_t *states;
 
     void         *i2c;
     void         *ddc;
@@ -737,6 +759,7 @@ t2r_bitblt(t2r_t *t2r)
     }
 
 done:
+    t2r->work += T2R_TIME_CMD + ((double) w * h * d.bytes * ((d.cmd & CMD_SOLID) ? T2R_TIME_FILL : (2.0 * T2R_TIME_FILL)));
     t2r->last_x = dx;
     t2r->last_y = dy;
 }
@@ -858,8 +881,13 @@ t2r_xfer_start(t2r_t *t2r, int opc)
 }
 
 static void
+t2r_take_time(t2r_t *t2r, int list);
+
+static void
 t2r_command_done(t2r_t *t2r)
 {
+    if (!t2r->dl_running)
+        t2r_take_time(t2r, 0);
     t2r->de[DE_INTP] |= INT_DD;
     if (t2r->clipped)
         t2r->de[DE_INTP] |= INT_CL;
@@ -1201,6 +1229,74 @@ t2r_sample(const t2r_t *t2r, const t2r_tri_t *t, int lod, double u, double v)
     return ret;
 }
 
+/* Texture coordinates of a pixel in texels of the largest map, and the map to
+   use. */
+static __inline int
+t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri_frac)
+{
+    double u    = v[VU];
+    double w    = v[VV];
+    double step = 1.0;
+    int    lod  = 0;
+
+    if (t->tex & TEX_PM) {
+        double q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
+
+        u *= q;
+        w *= q;
+        if (t->tex & TEX_MM) {
+            /* Texels per pixel, from the quotient rule. */
+            double ux = fabs((t->dx[VU] - (u * t->dx[VW])) * q);
+            double vx = fabs((t->dx[VV] - (w * t->dx[VW])) * q);
+            double uy = fabs((t->dy[VU] - (u * t->dy[VW])) * q);
+            double vy = fabs((t->dy[VV] - (w * t->dy[VW])) * q);
+
+            step = MAX(MAX(ux, vx), MAX(uy, vy));
+        }
+    } else if (t->tex & TEX_MM)
+        step = MAX(MAX(fabs(t->dx[VU]), fabs(t->dx[VV])), MAX(fabs(t->dy[VU]), fabs(t->dy[VV])));
+    if (t->tex & TEX_MM) {
+        /* The map changes at 1.5 texels per pixel, 3, 6 and so on. The
+           second pass of a trilinear triangle draws the other of the two
+           nearest maps, faded by a linear fraction. */
+        int    lo = 0;
+        double part;
+
+        while ((lo < t->mmn) && (step >= 2.0)) {
+            step *= 0.5;
+            lo++;
+        }
+        part = step - 1.0;
+        if ((part < 0.0) || (lo >= t->mmn))
+            part = 0.0;
+        if (part > 1.0)
+            part = 1.0;
+        lod = (part >= 0.5) ? (lo + 1) : lo;
+        if (t->tex & TEX_TMM) {
+            *tri_frac = (part >= 0.5) ? (1.0 - part) : part;
+            lod       = (part >= 0.5) ? lo : (lo + 1);
+            if (lod > t->mmn)
+                lod = t->mmn;
+        }
+    }
+
+    *pu = u;
+    *pw = w;
+    return lod;
+}
+
+/* Second pass of a trilinear triangle. */
+static __inline uint32_t
+t2r_fade(uint32_t col, uint32_t dst, double frac)
+{
+    uint32_t f = (uint32_t) (frac * 256.0);
+    uint32_t m = 0;
+
+    for (int i = 0; i < 32; i += 8)
+        m |= ((((col >> i) & 0xff) * f + ((dst >> i) & 0xff) * (256 - f)) >> 8) << i;
+    return m;
+}
+
 /* Colour of one pixel after texturing, lighting and fog. */
 static uint32_t
 t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, double *tri_frac)
@@ -1215,51 +1311,9 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
 
     if (t->tex & TEX_TM) {
         uint32_t texel;
-        double   u   = v[VU];
-        double   w   = v[VV];
-        int      lod  = 0;
-        double   step = 1.0;
-
-        if (t->tex & TEX_PM) {
-            double q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
-
-            u *= q;
-            w *= q;
-            if (t->tex & TEX_MM) {
-                /* Texels per pixel, from the quotient rule. */
-                double ux = fabs((t->dx[VU] - (u * t->dx[VW])) * q);
-                double vx = fabs((t->dx[VV] - (w * t->dx[VW])) * q);
-                double uy = fabs((t->dy[VU] - (u * t->dy[VW])) * q);
-                double vy = fabs((t->dy[VV] - (w * t->dy[VW])) * q);
-
-                step = MAX(MAX(ux, vx), MAX(uy, vy));
-            }
-        } else if (t->tex & TEX_MM)
-            step = MAX(MAX(fabs(t->dx[VU]), fabs(t->dx[VV])), MAX(fabs(t->dy[VU]), fabs(t->dy[VV])));
-        if (t->tex & TEX_MM) {
-            /* The map changes at 1.5 texels per pixel, 3, 6 and so on. The
-               second pass of a trilinear triangle draws the other of the two
-               nearest maps, faded by a linear fraction. */
-            int    lo = 0;
-            double part;
-
-            while ((lo < t->mmn) && (step >= 2.0)) {
-                step *= 0.5;
-                lo++;
-            }
-            part = step - 1.0;
-            if ((part < 0.0) || (lo >= t->mmn))
-                part = 0.0;
-            if (part > 1.0)
-                part = 1.0;
-            lod = (part >= 0.5) ? (lo + 1) : lo;
-            if (t->tex & TEX_TMM) {
-                *tri_frac = (part >= 0.5) ? (1.0 - part) : part;
-                lod       = (part >= 0.5) ? lo : (lo + 1);
-                if (lod > t->mmn)
-                    lod = t->mmn;
-            }
-        }
+        double   u;
+        double   w;
+        int      lod = t2r_lod(t, v, &u, &w, tri_frac);
 
         if ((t->c3d & C3D_P8) && (t->fmt == 0x0d)) {
             int iu = (fabs(u) < 1048576.0) ? (int) floor(u + 0.5) : 0;
@@ -1414,13 +1468,7 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
 
     if (t->tex & TEX_TMM) {
         /* Second trilinear pass: fade the next level in over the first. */
-        uint32_t dst = t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt);
-        uint32_t f   = (uint32_t) (frac * 256.0);
-        uint32_t m   = 0;
-
-        for (int i = 0; i < 32; i += 8)
-            m |= ((((col >> i) & 0xff) * f + ((dst >> i) & 0xff) * (256 - f)) >> 8) << i;
-        col = m;
+        col = t2r_fade(col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt), frac);
     } else if (t->acn & 0x400)
         col = t2r_blend(t2r, col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt));
 
@@ -1432,6 +1480,255 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
     pix = ((t->c3d & C3D_P8) && (t->d.bytes == 1)) ? (col & 0xff) : t2r_pack(col, t->d.fmt);
     t2r_store(t2r, &t->d, addr, pix);
     return 1;
+}
+
+static uint32_t t2r_lut[3][65536]; /* 4444, 1555 and 565 to 8888 */
+
+static void
+t2r_make_luts(void)
+{
+    for (int f = 0; f < 3; f++) {
+        for (uint32_t i = 0; i < 65536; i++)
+            t2r_lut[f][i] = t2r_texel_decode(0x10 + f, i);
+    }
+}
+
+static __inline int
+t2r_ifloor(double v)
+{
+    int i = (int) v;
+
+    return i - (v < (double) i);
+}
+
+/* Two components in the 32-bit halves of each word. */
+static __inline uint64_t
+t2r_split_rb(uint32_t c)
+{
+    return (uint64_t) (c & 0xff) | ((uint64_t) (c & 0xff0000) << 16);
+}
+
+static __inline uint64_t
+t2r_split_ag(uint32_t c)
+{
+    return (uint64_t) ((c >> 8) & 0xff) | ((uint64_t) (c >> 24) << 32);
+}
+
+/* What nearly every Direct3D triangle needs, without the rarely used parts of
+   t2r_pixel_3d(). Both must give the same pixels. */
+static int
+t2r_span_ok(const t2r_tri_t *t)
+{
+    const t2r_draw_t *d = &t->d;
+
+    if ((d->bytes == 1) || (d->rop != 0xc) || (d->mask != d->pmask) || (d->buf & 0x04) || (d->clip == 3))
+        return 0;
+    if ((d->cmd & (CMD_SOLID | CMD_STPLE)) || !(t->c3d & C3D_SH) || (t->c3d & C3D_P8))
+        return 0;
+    if ((t->c3d & C3D_ZE) && (t->zmax == 0xffffffff))
+        return 0;
+    if ((t->tex & TEX_TM) && ((t->fmt < 0x10) || (t->fmt == 0x13) || (t->fmt > 0x14) || (t->tex & (TEX_MIRX | TEX_MIRY))))
+        return 0;
+    return 1;
+}
+
+static void
+t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double *start)
+{
+    svga_t        *svga   = &t2r->svga;
+    uint8_t       *vram   = svga->vram;
+    const uint32_t vmask  = VRAM_SIZE - 1;
+    const uint32_t c3d    = t->c3d;
+    const uint32_t tex    = t->tex;
+    const uint32_t acn    = t->acn;
+    const int      ze     = !!(c3d & C3D_ZE);
+    const int      zw     = ze && !(c3d & C3D_ZRO);
+    const int      pzm    = !!(c3d & C3D_PZM);
+    const double   zscale = (c3d & C3D_ZS) ? (double) t->zmax : 1.0;
+    const uint32_t hith   = t2r->de[DE_HITH] & t->zmax;
+    const uint32_t yon    = t2r->de[DE_YON] & t->zmax;
+    const int      bytes  = t->d.bytes;
+    const int      tm     = tex & TEX_TM;
+    const int      need_w = (tm && (tex & TEX_PM)) || (ze && pzm);
+    const uint32_t *lut   = (tm && (t->fmt != 0x14)) ? t2r_lut[t->fmt - 0x10] : NULL;
+    uint32_t       addr   = t2r_dest(&t->d, xmin, y);
+    uint32_t       zaddr  = t->zorg + (y * (int) t->zptch) + (xmin * t->zbytes);
+    double         v[NVALS];
+    int            wrote = 0;
+
+    memcpy(v, start, sizeof(v));
+    for (int x = xmin; x <= xmax; x++, addr += bytes, zaddr += t->zbytes) {
+        uint32_t za  = zaddr & vmask;
+        uint32_t a   = addr & vmask;
+        uint32_t z   = 0;
+        uint32_t col;
+        uint32_t alpha;
+        double   frac = 0.0;
+
+        if (ze) {
+            double   dz = v[VZ];
+            uint32_t old;
+
+            if (pzm && (v[VW] != 0.0))
+                dz /= v[VW];
+            dz *= zscale;
+            z   = (dz <= 0.0) ? 0 : ((dz >= t->zmax) ? t->zmax : (uint32_t) dz);
+            old = (t->zbytes == 2) ? AS_U16(vram[za & ~1U]) : (AS_U32(vram[za & ~3U]) & t->zmax);
+            if (!t2r_cmp(c3d >> 5, z, old) || !t2r_cmp(c3d >> 11, z, hith) || !t2r_cmp(c3d >> 8, z, yon))
+                goto next;
+        }
+
+        col   = ARGB(t2r_clamp8(v[VA]), t2r_clamp8(v[VR]), t2r_clamp8(v[VG]), t2r_clamp8(v[VB]));
+        alpha = col >> 24;
+
+        if (tm) {
+            double   u = v[VU];
+            double   w = v[VV];
+            int      lod;
+            uint32_t texel;
+            uint32_t um;
+            uint32_t vm;
+            uint32_t ptch;
+            uint32_t base;
+
+            if ((tex & (TEX_PM | TEX_MM)) == TEX_PM) {
+                double q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
+
+                u *= q;
+                w *= q;
+                lod = 0;
+            } else
+                lod = t2r_lod(t, v, &u, &w, &frac);
+            if (lod) {
+                u /= (double) (1 << lod);
+                w /= (double) (1 << lod);
+            }
+            if (!(fabs(u) < 1048576.0) || !(fabs(w) < 1048576.0))
+                u = w = 0.0;
+
+            um   = (t->wlog > lod) ? ((1U << (t->wlog - lod)) - 1) : 0;
+            vm   = (t->hlog > lod) ? ((1U << (t->hlog - lod)) - 1) : 0;
+            ptch = MAX(t->tptch >> lod, 16);
+            base = t->lod[lod];
+#define FETCH(uu, vv) (lut ? lut[AS_U16(vram[(base + (((vv) & vm) * ptch) + (((uu) & um) << 1)) & vmask & ~1U])] : AS_U32(vram[(base + (((vv) & vm) * ptch) + (((uu) & um) << 2)) & vmask & ~3U]))
+            if (tex & TEX_NM)
+                texel = FETCH(t2r_ifloor(u + 0.5), t2r_ifloor(w + 0.5));
+            else {
+                int      iu = t2r_ifloor(u * 256.0);
+                int      iv = t2r_ifloor(w * 256.0);
+                uint32_t fu = iu & 0xff;
+                uint32_t fv = iv & 0xff;
+
+                iu >>= 8;
+                iv >>= 8;
+                {
+                    uint32_t c0 = FETCH(iu, iv);
+                    uint32_t c1 = FETCH(iu + 1, iv);
+                    uint32_t c2 = FETCH(iu, iv + 1);
+                    uint32_t c3 = FETCH(iu + 1, iv + 1);
+
+                    if ((c0 == c1) && (c0 == c2) && (c0 == c3))
+                        texel = c0;
+                    else {
+                        uint64_t rb = (((t2r_split_rb(c0) * (256 - fu)) + (t2r_split_rb(c1) * fu)) * (256 - fv)) +
+                                      (((t2r_split_rb(c2) * (256 - fu)) + (t2r_split_rb(c3) * fu)) * fv);
+                        uint64_t ag = (((t2r_split_ag(c0) * (256 - fu)) + (t2r_split_ag(c1) * fu)) * (256 - fv)) +
+                                      (((t2r_split_ag(c2) * (256 - fu)) + (t2r_split_ag(c3) * fu)) * fv);
+
+                        texel = (uint32_t) ((rb >> 16) & 0xff) | ((uint32_t) (rb >> 32) & 0xff0000) |
+                                ((uint32_t) (ag >> 8) & 0xff00) | ((uint32_t) (ag >> 24) & 0xff000000);
+                    }
+                }
+            }
+#undef FETCH
+            if (!(acn & 0x01000000))
+                alpha = (acn & 0x02000000) ? t2r_mul8(texel >> 24, alpha) : (texel >> 24);
+            else if (acn & 0x02000000)
+                alpha = 0;
+            if (tex & TEX_RM)
+                col = (t2r_mul8((texel >> 16) & 0xff, (col >> 16) & 0xff) << 16) | (t2r_mul8((texel >> 8) & 0xff, (col >> 8) & 0xff) << 8) |
+                      t2r_mul8(texel & 0xff, col & 0xff);
+            else if (acn & 0x04000000) {
+                uint32_t ta = texel >> 24;
+
+                col = (t2r_lerp8((texel >> 16) & 0xff, (col >> 16) & 0xff, ta) << 16) |
+                      (t2r_lerp8((texel >> 8) & 0xff, (col >> 8) & 0xff, ta) << 8) | t2r_lerp8(texel & 0xff, col & 0xff, ta);
+            } else
+                col = texel;
+        } else if ((acn & 0x03000000) == 0x03000000)
+            alpha = 0;
+
+        if ((acn & 0x00080000) && !t2r_cmp(acn >> 16, (c3d & C3D_AMSK) && (c3d & C3D_FEN) ? t2r_lerp8(alpha, t->fog >> 24, t2r_clamp8(v[VF])) : alpha, (t->alpha >> 16) & 0xff))
+            goto next;
+
+        if (c3d & C3D_SPE) {
+            uint32_t sr = ((col >> 16) & 0xff) + t2r_clamp8(v[VSR]);
+            uint32_t sg = ((col >> 8) & 0xff) + t2r_clamp8(v[VSG]);
+            uint32_t sb = (col & 0xff) + t2r_clamp8(v[VSB]);
+
+            col = (MIN(sr, 255) << 16) | (MIN(sg, 255) << 8) | MIN(sb, 255);
+        }
+        if (c3d & C3D_FEN) {
+            uint32_t f = t2r_clamp8(v[VF]);
+
+            col = (t2r_lerp8((col >> 16) & 0xff, (t->fog >> 16) & 0xff, f) << 16) |
+                  (t2r_lerp8((col >> 8) & 0xff, (t->fog >> 8) & 0xff, f) << 8) | t2r_lerp8(col & 0xff, t->fog & 0xff, f);
+            if (c3d & C3D_AMSK)
+                alpha = t2r_lerp8(alpha, t->fog >> 24, f);
+        }
+        col = (col & 0xffffff) | (alpha << 24);
+
+        if ((tex & TEX_TMM) || (acn & 0x400)) {
+            uint32_t dst = t2r_unpack((bytes == 2) ? AS_U16(vram[a & ~1U]) : AS_U32(vram[a & ~3U]), t->d.fmt);
+
+            if (tex & TEX_TMM)
+                col = t2r_fade(col, dst, frac);
+            else
+                col = t2r_blend(t2r, col, dst);
+        }
+
+        if (zw) {
+            if (t->zbytes == 2)
+                AS_U16(vram[za & ~1U]) = z;
+            else
+                AS_U32(vram[za & ~3U]) = z;
+        }
+        if (bytes == 2) {
+            if (t->dither)
+                col = t2r_dither(col, t->d.fmt, t->dither, x, y);
+            AS_U16(vram[a & ~1U]) = t2r_pack(col, t->d.fmt);
+        } else
+            AS_U32(vram[a & ~3U]) = col;
+        wrote = 1;
+
+next:
+        /* Only what the triangle uses. */
+        v[VA] += t->dx[VA];
+        v[VR] += t->dx[VR];
+        v[VG] += t->dx[VG];
+        v[VB] += t->dx[VB];
+        v[VZ] += t->dx[VZ];
+        if (need_w)
+            v[VW] += t->dx[VW];
+        if (tm) {
+            v[VU] += t->dx[VU];
+            v[VV] += t->dx[VV];
+        }
+        if (c3d & C3D_FEN)
+            v[VF] += t->dx[VF];
+        if (c3d & C3D_SPE) {
+            v[VSR] += t->dx[VSR];
+            v[VSG] += t->dx[VSG];
+            v[VSB] += t->dx[VSB];
+        }
+    }
+
+    if (wrote) {
+        uint32_t first = t2r_dest(&t->d, xmin, y);
+
+        for (uint32_t p = first >> 12; p <= ((addr - 1) >> 12); p++)
+            svga->changedvram[p & (vmask >> 12)] = svga->monitor->mon_changeframecount;
+    }
 }
 
 static double
@@ -1557,6 +1854,69 @@ t2r_cp_z(const t2r_t *t2r, int n)
     return ((int64_t) (((uint64_t) hi << 52) | ((uint64_t) lo << 20))) >> 20;
 }
 
+/* Optional log of the drawing modes programs use, one line per mode. */
+#define MAX_STATES 512
+
+typedef struct t2r_state_t {
+    uint32_t   key[7]; /* CMD, BUF_CTRL, 3D_CTRL, ACNTRL, TEX_CTRL, ALPHA, FOG_COL */
+    uint32_t   tris;
+    uint64_t   pixels;
+    uint32_t   argb;
+    uint32_t   spec;
+    double     z;
+    double     w;
+} t2r_state_t;
+
+static void
+t2r_log_state(t2r_t *t2r, const t2r_tri_t *t, const t2r_vert_t *p, uint32_t pixels)
+{
+    uint32_t key[7] = { t->d.cmd, t->d.buf, t->c3d, t->acn, t->tex & ~0x00ff0000, t->alpha, t->fog };
+    int      i;
+
+    for (i = t2r->nstates - 1; i >= 0; i--) {
+        if (!memcmp(t2r->states[i].key, key, sizeof(key)))
+            break;
+    }
+    if (i < 0) {
+        t2r_state_t *n;
+
+        if (t2r->nstates >= MAX_STATES)
+            return;
+        i = t2r->nstates++;
+        n = &t2r->states[i];
+        memcpy(n->key, key, sizeof(key));
+        n->argb = ARGB((uint32_t) p[0].v[VA], (uint32_t) p[0].v[VR], (uint32_t) p[0].v[VG], (uint32_t) p[0].v[VB]);
+        n->spec = ARGB((uint32_t) p[0].v[VF], (uint32_t) p[0].v[VSR], (uint32_t) p[0].v[VSG], (uint32_t) p[0].v[VSB]);
+        n->z    = p[0].v[VZ];
+        n->w    = p[0].v[VW];
+    }
+    t2r->states[i].tris++;
+    t2r->states[i].pixels += pixels;
+}
+
+static void
+t2r_write_states(t2r_t *t2r)
+{
+    char  fn[2048];
+    FILE *fp;
+
+    if (!t2r->log3d || !t2r->nstates)
+        return;
+    path_append_filename(fn, usr_path, "revolution3d-modes.txt");
+    fp = plat_fopen(fn, "wt");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "CMD      BUF_CTRL 3D_CTRL  ACNTRL   TEX_CTRL ALPHA    FOG_COL  triangles     pixels  first vertex: ARGB, fog+specular, z, w\n");
+    for (int i = 0; i < t2r->nstates; i++) {
+        const t2r_state_t *n = &t2r->states[i];
+
+        for (int k = 0; k < 7; k++)
+            fprintf(fp, "%08X ", n->key[k]);
+        fprintf(fp, "%9u %10" PRIu64 "  %08X %08X %g %g\n", n->tris, n->pixels, n->argb, n->spec, n->z, n->w);
+    }
+    fclose(fp);
+}
+
 static void
 t2r_trian(t2r_t *t2r)
 {
@@ -1577,6 +1937,8 @@ t2r_trian(t2r_t *t2r)
     int64_t    zline = 0;
     int64_t    dzdx  = 0;
     int64_t    dzdy  = 0;
+    int        fast;
+    uint32_t   pixels = 0;
 
     t2r_setup_3d(t2r, &t);
     for (int i = 0; i < 3; i++) {
@@ -1584,6 +1946,8 @@ t2r_trian(t2r_t *t2r)
         if ((fabs(p[i].x) > 32767.0) || (fabs(p[i].y) > 32767.0))
             return;
     }
+
+    fast = t2r_span_ok(&t) && !t2r->slow_path;
 
     area = ((p[1].x - p[0].x) * (p[2].y - p[0].y)) - ((p[2].x - p[0].x) * (p[1].y - p[0].y));
     if (area == 0.0)
@@ -1698,6 +2062,11 @@ t2r_trian(t2r_t *t2r)
                 continue;
             for (int i = 0; i < NVALS; i++)
                 v[i] = t.v0[i] + (t.dy[i] * y) + (t.dx[i] * xmin);
+            pixels += xmax - xmin + 1;
+            if (fast) {
+                t2r_span(t2r, &t, xmin, xmax, y, v);
+                continue;
+            }
 
             for (int x = xmin; x <= xmax; x++) {
                 uint32_t base;
@@ -1709,6 +2078,10 @@ t2r_trian(t2r_t *t2r)
             }
         }
     }
+
+    t2r->work += T2R_TIME_TRI > (pixels * T2R_TIME_PIXEL) ? T2R_TIME_TRI : (pixels * T2R_TIME_PIXEL);
+    if (t2r->log3d)
+        t2r_log_state(t2r, &t, p, pixels);
 }
 
 static void
@@ -1859,6 +2232,32 @@ t2r_command_3d(t2r_t *t2r)
 /* ------------------------------------------------------------------ */
 /* Display list processor                                             */
 /* ------------------------------------------------------------------ */
+static uint64_t
+t2r_us(double us)
+{
+    return (uint64_t) ((us * (double) TIMER_USEC) / 4294967296.0);
+}
+
+/* Let the commands drawn since the last call occupy the engine. */
+static void
+t2r_take_time(t2r_t *t2r, int list)
+{
+    if (t2r->timing) {
+        uint64_t start = (t2r->busy_until > tsc) ? t2r->busy_until : tsc;
+
+        if (list)
+            t2r->list_start = start;
+        t2r->busy_until = start + t2r_us(t2r->work);
+    }
+    t2r->work = 0.0;
+}
+
+static __inline int
+t2r_busy(const t2r_t *t2r)
+{
+    return t2r->timing && (tsc < t2r->busy_until);
+}
+
 static void
 t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
 {
@@ -1902,6 +2301,7 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
     /* The address register is left at the end of the list. */
     t2r->dl_used       = 1;
     t2r->de[DE_DL_ADR] = t2r->dl_cur;
+    t2r_take_time(t2r, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1920,9 +2320,9 @@ t2r_de_read(const t2r_t *t2r, uint32_t addr)
 
     switch (reg) {
         case DE_FLOW:
-            return (t2r->xfer ? 0x09 : 0x00) | (t2r->clipped ? 0x04 : 0x00);
+            return (t2r->xfer ? 0x09 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
         case DE_BUSY:
-            return 0;
+            return t2r->timing && (tsc < t2r->list_start);
         case DE_CMD_3D:
             return cmd;
         case DE_CMD_OPC:
@@ -1939,8 +2339,13 @@ t2r_de_read(const t2r_t *t2r, uint32_t addr)
             return (cmd >> 28) & 0x07;
         case DE_CP0 ... DE_CP0 + 4:
             return t2r->de[reg - DE_CP0 + DE_XY0];
+        case DE_DL_ADR:
+            /* Bit 30: one list runs and another waits. */
+            return (t2r->de[DE_DL_ADR] & ~0x40000000) | ((t2r->timing && (tsc < t2r->list_start)) ? 0x40000000 : 0);
         case DE_DL_CNTRL:
             /* Only the status bits read back; bit 10 is "stopped". */
+            if (t2r_busy(t2r))
+                return 0;
             return t2r->dl_used ? 0x00000400 : 0x0001fc70;
         case DE_3D_TRIG:
             return 0;
@@ -3116,6 +3521,9 @@ t2r_reset(void *priv)
     t2r->xfer       = 0;
     t2r->clipped    = 0;
     t2r->dl_used    = 0;
+    t2r->busy_until = 0;
+    t2r->list_start = 0;
+    t2r->work       = 0.0;
     t2r->db_pending = 0;
     t2r->fields     = 0;
 
@@ -3131,6 +3539,12 @@ t2r_init(const device_t *info)
 {
     t2r_t  *t2r  = (t2r_t *) calloc(1, sizeof(t2r_t));
     svga_t *svga = &t2r->svga;
+
+    t2r->timing = device_get_config_int("timing");
+    t2r->log3d  = device_get_config_int("log3d");
+    if (t2r->log3d)
+        t2r->states = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
+    t2r_make_luts();
 
     rom_init(&t2r->bios_rom, ROM_REVOLUTION3D, 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
     mem_mapping_disable(&t2r->bios_rom.mapping);
@@ -3179,6 +3593,8 @@ t2r_close(void *priv)
 
     ddc_close(t2r->ddc);
     i2c_gpio_close(t2r->i2c);
+    t2r_write_states(t2r);
+    free(t2r->states);
     svga_close(&t2r->svga);
     free(t2r);
 }
@@ -3199,6 +3615,34 @@ t2r_force_redraw(void *priv)
     t2r->svga.fullchange = t2r->svga.monitor->mon_changeframecount;
 }
 
+// clang-format off
+static const device_config_t t2r_config[] = {
+    {
+        .name           = "timing",
+        .description    = "3D speed of the real card",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "log3d",
+        .description    = "Log 3D drawing modes",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+};
+// clang-format on
+
 const device_t number9_revolution3d_pci_device = {
     .name          = "Number Nine Revolution 3D (Ticket to Ride) (PCI)",
     .internal_name = "revolution3d_pci",
@@ -3210,5 +3654,5 @@ const device_t number9_revolution3d_pci_device = {
     .available     = t2r_available,
     .speed_changed = t2r_speed_changed,
     .force_redraw  = t2r_force_redraw,
-    .config        = NULL
+    .config        = t2r_config
 };
