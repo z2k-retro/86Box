@@ -1140,7 +1140,7 @@ t2r_xfer_read(t2r_t *t2r)
 #define LIM_3D_MAX       4095
 
 /* Interpolated values. */
-enum { VA = 0, VR, VG, VB, VF, VSR, VSG, VSB, VW, VU, VV, VZ, NVALS };
+enum { VA = 0, VR, VG, VB, VF, VSR, VSG, VSB, VW, VU, VV, VZ, VLEFT, NVALS }; /* VLEFT: pixels to the right on this line */
 
 typedef struct t2r_vert_t {
     double x;
@@ -1217,11 +1217,8 @@ t2r_mul8(uint32_t a, uint32_t b)
 static __inline uint32_t
 t2r_lerp8(uint32_t a, uint32_t b, uint32_t f)
 {
-    uint32_t p = a * f;
-    uint32_t q = b * (255 - f);
-    uint32_t v = (p >> 8) + (q >> 8) + (((p | q) >> 7) & 1);
-
-    return (v > 255) ? 255 : v;
+    /* Fitted to captures of fog. */
+    return ((a * f) + (b * (256 - f)) + 128) >> 8;
 }
 
 static uint32_t
@@ -1229,8 +1226,9 @@ t2r_texel_decode(int fmt, uint32_t t)
 {
 #define X2(v) (((v) & 3) * 0x55)
 #define X3(v) ((((v) & 7) << 5) | (((v) & 7) << 2) | (((v) & 7) >> 1))
-#define X4(v) (((v) & 15) * 0x11)
-/* Measured on a card: colours of 5 and 6 bits are only shifted up. */
+#define X4(v) (((v) & 15) << 4)
+/* Measured on a card: colours of 4, 5 and 6 bits are only shifted up. The
+   alpha of 4444 has not been measured. */
 #define X5(v) (((v) & 31) << 3)
 #define X6(v) (((v) & 63) << 2)
 #define ARGB(a, r, g, b) (((uint32_t) (a) << 24) | ((r) << 16) | ((g) << 8) | (b))
@@ -1243,7 +1241,7 @@ t2r_texel_decode(int fmt, uint32_t t)
         case 0x06:
         case 0x0a:
         case 0x10:
-            return ARGB(X4(t >> 12), X4(t >> 8), X4(t >> 4), X4(t));
+            return ARGB(((t >> 12) & 15) * 0x11, X4(t >> 8), X4(t >> 4), X4(t));
         case 0x00:
         case 0x04:
         case 0x08:
@@ -1267,10 +1265,10 @@ t2r_texel(const t2r_t *t2r, const t2r_tri_t *t, int lod, int u, int v)
     uint32_t ptch;
     uint32_t raw;
 
-    if ((t->tex & TEX_MIRX) && (u & (1 << wl)))
+    /* Not what the manual says: on a card TEX_CTRL bit 11 turns every copy of
+       the picture round from left to right and bit 10 does nothing. */
+    if (t->tex & TEX_MIRY)
         u = ~u;
-    if ((t->tex & TEX_MIRY) && (v & (1 << hl)))
-        v = ~v;
     u &= (1 << wl) - 1;
     v &= (1 << hl) - 1;
 
@@ -1307,8 +1305,8 @@ t2r_sample(const t2r_t *t2r, const t2r_tri_t *t, int lod, double u, double v)
 
     iu = (int) floor(u * 256.0);
     iv = (int) floor(v * 256.0);
-    fu = iu & 0xff;
-    fv = iv & 0xff;
+    fu = iu & 0xe0; /* eight steps between texels, measured */
+    fv = iv & 0xe0;
     iu >>= 8;
     iv >>= 8;
     c[0] = t2r_texel(t2r, t, lod, iu, iv);
@@ -1326,48 +1324,59 @@ t2r_sample(const t2r_t *t2r, const t2r_tri_t *t, int lod, double u, double v)
 
 /* Texture coordinates of a pixel in texels of the largest map, and the map to
    use. */
-static __inline int
+/* Sixteenths of a texel, as the choice of maps sees coordinates. */
+static __inline double
+t2r_sixteenth(double u)
+{
+    return floor((u * 16.0) + 0.004);
+}
+
+static int
 t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri_frac)
 {
-    double u    = v[VU];
-    double w    = v[VV];
-    double step = 1.0;
-    int    lod  = 0;
+    double u   = v[VU];
+    double w   = v[VV];
+    double q   = 1.0;
+    int    lod = 0;
 
     if (t->tex & TEX_PM) {
-        double q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
-
+        q = (v[VW] != 0.0) ? (1.0 / v[VW]) : 0.0;
         u *= q;
         w *= q;
-        if (t->tex & TEX_MM) {
-            /* Texels per pixel, from the quotient rule. */
-            double ux = fabs((t->dx[VU] - (u * t->dx[VW])) * q);
-            double vx = fabs((t->dx[VV] - (w * t->dx[VW])) * q);
-            double uy = fabs((t->dy[VU] - (u * t->dy[VW])) * q);
-            double vy = fabs((t->dy[VV] - (w * t->dy[VW])) * q);
-
-            step = MAX(MAX(ux, vx), MAX(uy, vy));
-        }
-    } else if (t->tex & TEX_MM)
-        step = MAX(MAX(fabs(t->dx[VU]), fabs(t->dx[VV])), MAX(fabs(t->dy[VU]), fabs(t->dy[VV])));
+    }
     if (t->tex & TEX_MM) {
-        /* The map changes at 2 texels per pixel, 4, 8 and so on. A video of a
-           real board shows this: at exactly 2 it wavers between two maps from
-           one column to the next. We stay with the larger one there. The
-           second pass of a trilinear triangle fades in the next map. */
-        double part;
+        /* Measured: only the step to the next pixel on the right counts, in
+           whole sixteenths of a texel, and the maps change at 2, 4, 8 and 16
+           texels. The last pixel of a line has no neighbour and always gets
+           the largest map. */
+        double step = 0.0;
 
-        while ((lod < t->mmn) && (step > 2.0001)) {
+        if ((v[VLEFT] >= 0.5) || (t->tex & TEX_TMM)) {
+            double dir = (v[VLEFT] >= 0.5) ? 1.0 : -1.0;
+            double un  = v[VU] + (dir * t->dx[VU]);
+            double wn  = v[VV] + (dir * t->dx[VV]);
+
+            if (t->tex & TEX_PM) {
+                double wq = v[VW] + (dir * t->dx[VW]);
+
+                q = (wq != 0.0) ? (1.0 / wq) : 0.0;
+                un *= q;
+                wn *= q;
+            }
+            un   = fabs(t2r_sixteenth(un) - t2r_sixteenth(u));
+            wn   = fabs(t2r_sixteenth(wn) - t2r_sixteenth(w));
+            step = MAX(un, wn) / 16.0;
+        }
+        while ((lod < t->mmn) && (step >= 2.0)) {
             step *= 0.5;
             lod++;
         }
+        /* The second pass of a trilinear triangle fades in the next map, in
+           quarters (one measurement: 1.6 texels gave one half). */
         if (t->tex & TEX_TMM) {
-            part = (lod < t->mmn) ? (step - 1.0) : 0.0;
-            if (part < 0.0)
-                part = 0.0;
-            if (part > 1.0)
-                part = 1.0;
-            *tri_frac = part;
+            double part = (lod < t->mmn) ? (floor((step - 1.0) * 4.0) * 0.25) : 0.0;
+
+            *tri_frac = (part < 0.0) ? 0.0 : ((part > 0.75) ? 1.0 : part);
             if (lod < t->mmn)
                 lod++;
         }
@@ -1480,28 +1489,30 @@ static const uint8_t t2r_bayer[8][8] = {
     { 63, 31, 55, 23, 61, 29, 53, 21 }
 };
 
+/* An offset of up to nearly 8 is added before the low bits are dropped. All of
+   this is measured: the matrix loses every other column, green gets twice the
+   offset it should at 565 and half of what the others get at 1555. */
 static uint32_t
 t2r_dither(uint32_t col, int fmt, int mode, int x, int y)
 {
-    static const uint8_t keep[4][3] = { { 3, 3, 2 }, { 5, 5, 5 }, { 8, 8, 8 }, { 5, 6, 5 } };
-    uint32_t             out        = col & 0xff000000;
-    int                  m          = (1 << mode) - 1;
-    /* The smaller matrices are the corner of the 8x8 one, rescaled. */
-    int                  th = t2r_bayer[y & m][x & m] >> (6 - (mode << 1));
+    int      m   = (1 << mode) - 1;
+    uint32_t th  = t2r_bayer[y & m][(x << 1) & m] >> 3;
+    uint32_t thg = (fmt == 1) ? (th >> 1) : th;
+    uint32_t r   = ((col >> 16) & 0xff);
+    uint32_t g   = ((col >> 8) & 0xff);
+    uint32_t b   = (col & 0xff);
 
-    for (int i = 0; i < 3; i++) {
-        int      shift = 16 - (i << 3);
-        uint32_t v     = (col >> shift) & 0xff;
-
-        /* One step up where the lost bits exceed the threshold. */
-        int      lost = 8 - keep[fmt][i];
-        uint32_t frac = v & ((1 << lost) - 1);
-
-        if ((frac << 8) > ((uint32_t) th << (lost + 8 - (mode << 1))))
-            v = ((v + (1 << lost)) > 255) ? 255 : (v + (1 << lost));
-        out |= v << shift;
+    if (fmt == 0) {
+        /* 8 bpp has not been measured. */
+        r += th << 2;
+        g += th << 2;
+        b += th << 3;
+    } else {
+        r += th;
+        g += thg;
+        b += th;
     }
-    return out;
+    return (col & 0xff000000) | (MIN(r, 255) << 16) | (MIN(g, 255) << 8) | MIN(b, 255);
 }
 
 /* Depth of a pixel in buffer units, with the depth and plane tests. */
@@ -1548,7 +1559,7 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
             if ((t->c3d & C3D_PZM) && (v[VW] != 0.0))
                 dz /= v[VW];
             if (t->c3d & C3D_ZS)
-                dz *= t->zmax;
+                dz *= t->zmax + 1.0;
             z = (dz <= 0.0) ? 0 : ((dz >= t->zmax) ? t->zmax : (uint32_t) dz);
         }
         if (!t2r_depth(t2r, t, zaddr, z))
@@ -1638,7 +1649,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
     const int      ze     = !!(c3d & C3D_ZE);
     const int      zw     = ze && !(c3d & C3D_ZRO);
     const int      pzm    = !!(c3d & C3D_PZM);
-    const double   zscale = (c3d & C3D_ZS) ? (double) t->zmax : 1.0;
+    const double   zscale = (c3d & C3D_ZS) ? (t->zmax + 1.0) : 1.0;
     const uint32_t hith   = t2r->de[DE_HITH] & t->zmax;
     const uint32_t yon    = t2r->de[DE_YON] & t->zmax;
     const int      bytes  = t->d.bytes;
@@ -1710,8 +1721,8 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
             else {
                 int      iu = t2r_ifloor(u * 256.0);
                 int      iv = t2r_ifloor(w * 256.0);
-                uint32_t fu = iu & 0xff;
-                uint32_t fv = iv & 0xff;
+                uint32_t fu = iu & 0xe0;
+                uint32_t fv = iv & 0xe0;
 
                 iu >>= 8;
                 iv >>= 8;
@@ -1807,6 +1818,7 @@ next:
         if (tm) {
             v[VU] += t->dx[VU];
             v[VV] += t->dx[VV];
+            v[VLEFT] -= 1.0;
         }
         if (c3d & C3D_FEN)
             v[VF] += t->dx[VF];
@@ -1845,6 +1857,8 @@ t2r_load_vertex(const t2r_t *t2r, const t2r_tri_t *t, t2r_vert_t *p, int cp)
     /* CP0-4 are the XY registers. */
     for (int i = 0; i < 8; i++)
         r[i] = ((cp + i) <= 4) ? t2r->de[DE_XY0 + cp + i] : t2r->de[DE_CP0 + cp + i];
+
+    p->v[VLEFT] = 0.0; /* set for each line of pixels */
 
     p->x     = t2r_reg_float(r[0]);
     p->y     = t2r_reg_float(r[1]);
@@ -2281,7 +2295,8 @@ t2r_trian(t2r_t *t2r)
             xmax--;
 
         {
-            int xs = xmin;
+            int xs   = xmin;
+            int xend = xmax;
 
             if (t.d.clip == 2) {
                 if ((xmin < t.d.x0) || (xmax > t.d.x1))
@@ -2295,6 +2310,8 @@ t2r_trian(t2r_t *t2r)
                 continue;
             for (int i = 0; i < NVALS; i++)
                 v[i] = t.v0[i] + (t.dy[i] * y) + (t.dx[i] * xmin);
+            v[VLEFT]    = xend - xmin;
+            t.dx[VLEFT] = -1.0;
             pixels += xmax - xmin + 1;
             if (fast) {
                 t2r_span(t2r, &t, xmin, xmax, y, v);
