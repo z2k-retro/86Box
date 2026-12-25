@@ -403,6 +403,9 @@ typedef struct t2r_t {
 
     int           chipblend; /* 16 bpp blending with the chip's faults */
     int           log3d;
+    struct t2r_frame_t *frames; /* what happened in each of the last frames */
+    struct t2r_frame_t *frame;  /* the one going on, or NULL without the log */
+    uint32_t      frames_n;
     struct t2r_log2d_t *log2d; /* the last things drawn where Windows has its clock */
     uint32_t      log2d_n;
     int           nstates;
@@ -483,6 +486,37 @@ t2r_vram_rpix(const t2r_t *t2r, uint32_t addr, int bytes)
         ret |= (uint32_t) t2r_vram_r8(t2r, addr + i) << (i << 3);
     return ret;
 }
+
+/* The log of frames: who changed video memory, and where, between one vertical
+   blank and the next. For finding out why something moves in jerks. */
+#define FRAMES_MAX 16384
+#define FRAME_OPS  6
+
+typedef struct t2r_frame_t {
+    uint64_t when;
+    uint32_t shown;    /* address and pitch of the picture on the screen */
+    uint32_t pitch;
+    uint32_t adr[4];   /* first new display addresses asked for */
+    uint32_t adr_n;
+    uint32_t cpu_n;    /* writes through the memory windows */
+    uint32_t cpu_vis;  /* those into the picture being shown */
+    uint32_t cpu_lo;
+    uint32_t cpu_hi;
+    uint32_t yuv_n;
+    uint32_t rd_n;     /* reads of memory, DB_ADR, CRT_LCNT, FLOW, BUSY, DL_ADR */
+    uint32_t rd_adr;
+    uint32_t rd_line;
+    uint32_t rd_flow;
+    uint32_t rd_busy;
+    uint32_t rd_dl;
+    uint32_t dac_n;    /* writes to the RAMDAC */
+    uint32_t mode_n;   /* new timings */
+    uint32_t tri_n;
+    uint32_t op_n;     /* 2D commands; the first few with their registers */
+    uint32_t op[FRAME_OPS][12];
+} t2r_frame_t;
+
+static const uint8_t t2r_frame_regs[12] = { DE_CMD, DE_BUF_CTRL, DE_SORG, DE_DORG, DE_SPTCH, DE_DPTCH, DE_XY0, DE_XY1, DE_XY2, DE_ACNTRL, DE_ALPHA, DE_FORE };
 
 static __inline void
 t2r_vram_wpix(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
@@ -2557,6 +2591,50 @@ t2r_log2d_add(t2r_t *t2r, uint32_t kind, uint32_t addr, uint32_t val)
 }
 
 static void
+t2r_frame_next(t2r_t *t2r)
+{
+    t2r_frame_t *f;
+
+    t2r->frame->when  = tsc;
+    f = t2r->frame    = &t2r->frames[++t2r->frames_n & (FRAMES_MAX - 1)];
+    memset(f, 0, sizeof(t2r_frame_t));
+    f->shown  = t2r->svga.memaddr_latch;
+    f->pitch  = t2r->svga.rowoffset;
+    f->cpu_lo = 0xffffffff;
+}
+
+static void
+t2r_frames_write(t2r_t *t2r)
+{
+    char     fn[2048];
+    FILE    *fp;
+    uint32_t first = (t2r->frames_n >= FRAMES_MAX) ? (t2r->frames_n - FRAMES_MAX + 1) : 0;
+
+    if (!t2r->frames)
+        return;
+    path_append_filename(fn, usr_path, "revolution3d-frames.txt");
+    fp = plat_fopen(fn, "wt");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "end_us shown pitch | n adr0-3 | cpu visible lo hi yuv | reads: mem adr line flow busy dl | dac modes tris ops | CMD BUF SORG DORG SPTCH DPTCH XY0 XY1 XY2 ACNTRL ALPHA FORE ...\n");
+    for (uint32_t n = first; n <= t2r->frames_n; n++) {
+        const t2r_frame_t *f = &t2r->frames[n & (FRAMES_MAX - 1)];
+
+        fprintf(fp, "%.0f %X %u | %u %X %X %X %X | %u %u %X %X %u | %u %u %u %u %u %u | %u %u %u %u",
+                (double) f->when * 4294967296.0 / (double) TIMER_USEC, f->shown, f->pitch,
+                f->adr_n, f->adr[0], f->adr[1], f->adr[2], f->adr[3], f->cpu_n, f->cpu_vis, f->cpu_lo, f->cpu_hi, f->yuv_n,
+                f->rd_n, f->rd_adr, f->rd_line, f->rd_flow, f->rd_busy, f->rd_dl, f->dac_n, f->mode_n, f->tri_n, f->op_n);
+        for (uint32_t k = 0; k < MIN(f->op_n, FRAME_OPS); k++) {
+            fputs(" |", fp);
+            for (int i = 0; i < 12; i++)
+                fprintf(fp, " %X", f->op[k][i]);
+        }
+        fputc('\n', fp);
+    }
+    fclose(fp);
+}
+
+static void
 t2r_log2d_write(t2r_t *t2r)
 {
     char     fn[2048];
@@ -3192,6 +3270,8 @@ t2r_trian(t2r_t *t2r)
         double pix = tm ? (T2R_TIME_PIXEL_T + (((t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0)) : T2R_TIME_PIXEL;
 
         t2r->work += T2R_TIME_TRI + (rows * row) + (pixels * pix);
+        if (t2r->frame)
+            t2r->frame->tri_n++;
     }
     if (t2r->log3d) {
         t2r_log_state(t2r, t, p, pixels);
@@ -3295,6 +3375,14 @@ t2r_command(t2r_t *t2r)
 {
     int opc = OPC(t2r->de[DE_CMD]);
 
+    if (t2r->frame && (opc != OPC_LINE_3D) && (opc != OPC_TRIAN_3D)) {
+        t2r_frame_t *f = t2r->frame;
+
+        if (f->op_n < FRAME_OPS)
+            for (int i = 0; i < 12; i++)
+                f->op[f->op_n][i] = t2r->de[t2r_frame_regs[i]];
+        f->op_n++;
+    }
     t2r->clipped = 0;
     t2r->xfer    = 0;
     if ((opc != OPC_NOOP) && (opc != OPC_INV_TEX) && (opc != OPC_LINE_3D) && (opc != OPC_TRIAN_3D))
@@ -3500,6 +3588,8 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_PCTRL:
             return (t2r->de[DE_PCTRL] & 0xffff) | (t2r->lpat_len << 16) | (t2r->lpat_max << 21) | (t2r->lpat_pos << 24) | ((uint32_t) t2r->lpat_scale << 29);
         case DE_FLOW:
+            if (t2r->frame)
+                t2r->frame->rd_flow++;
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
             t2r_spin(t2r, !t2r->xfer && t2r_busy(t2r), t2r->busy_until);
             /* Bit 3 stays clear during a host transfer (measured), although
@@ -3508,6 +3598,8 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_BUSY:
             /* Not ready for a new command, because one waits already. */
             busy = t2r->timing && (tsc < t2r->list_start);
+            if (t2r->frame)
+                t2r->frame->rd_busy++;
             t2r->polls[1][busy]++;
             t2r_spin(t2r, busy, t2r->list_start);
             return busy;
@@ -3530,6 +3622,8 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_DL_ADR:
             /* Bit 30: one list runs and another waits. */
             busy = t2r->timing && (tsc < t2r->list_start);
+            if (t2r->frame)
+                t2r->frame->rd_dl++;
             t2r->polls[2][busy]++;
             t2r_spin(t2r, busy, t2r->list_start);
             return (t2r->de[DE_DL_ADR] & ~0x40000000) | (busy ? 0x40000000 : 0);
@@ -3646,6 +3740,8 @@ t2r_dac_read(t2r_t *t2r, int rs)
 static void
 t2r_dac_write(t2r_t *t2r, int rs, uint8_t val)
 {
+    if (t2r->frame)
+        t2r->frame->dac_n++;
     ibm_rgb528_ramdac_out(0x03c6 + ((rs + 2) & 3), !!(rs & 4), val, t2r->svga.ramdac, &t2r->svga);
 }
 
@@ -3677,6 +3773,8 @@ t2r_global_read(t2r_t *t2r, uint32_t addr)
     ret = t2r->global[reg];
     switch (reg) {
         case G_DB_ADR:
+            if (t2r->frame)
+                t2r->frame->rd_adr++;
             ret &= 0x01ffffff;
             if (t2r->db_pending)
                 ret |= 0x80000000;
@@ -3684,6 +3782,8 @@ t2r_global_read(t2r_t *t2r, uint32_t addr)
                 ret |= 0x20000000;
             break;
         case G_CRT_LCNT:
+            if (t2r->frame)
+                t2r->frame->rd_line++;
             /* Counts from 1, the first line being the start of blank. */
             if (!t2r_native_on(t2r))
                 return 0;
@@ -3720,6 +3820,11 @@ t2r_global_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
 
     t2r->global[reg] = (old & ~mask) | (val & mask);
     if (reg == G_DB_ADR) {
+        if (t2r->frame) {
+            if (t2r->frame->adr_n < 4)
+                t2r->frame->adr[t2r->frame->adr_n] = t2r->global[reg];
+            t2r->frame->adr_n++;
+        }
         if (t2r_native_on(t2r))
             t2r->db_pending = 1;
         else
@@ -4205,6 +4310,8 @@ t2r_mem_read(t2r_t *t2r, uint32_t addr, int bytes)
 
                 if ((t2r->mw[win][MW_CTRL] >> 4) & 3)
                     break; /* virtual buffer, which this board does not have, or off */
+                if (t2r->frame)
+                    t2r->frame->rd_n++;
                 addr = t2r_mw_offset(t2r, win, addr);
                 t2r_sync_page(t2r, addr, 0);
                 if (hdf)
@@ -4263,6 +4370,18 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
 
                 if ((t2r->mw[win][MW_CTRL] >> 24) & 3)
                     break;
+                if (t2r->frame) {
+                    t2r_frame_t *f = t2r->frame;
+                    uint32_t     a = t2r_mw_offset(t2r, win, addr);
+
+                    f->cpu_n++;
+                    f->cpu_lo = MIN(f->cpu_lo, a);
+                    f->cpu_hi = MAX(f->cpu_hi, a);
+                    if ((a - f->shown) < (f->pitch * (uint32_t) t2r->svga.dispend))
+                        f->cpu_vis++;
+                    if (t2r->mw[win][MW_CTRL] & 0x00100000)
+                        f->yuv_n++;
+                }
                 /* At 8 bpp nothing is converted (measured). */
                 if ((t2r->mw[win][MW_CTRL] & 0x00100000) && (t2r->mw[win][MW_CTRL] & 0x0c000000)) {
                     t2r_yuv_collect(t2r, win, addr, data, mask);
@@ -4633,6 +4752,8 @@ t2r_recalctimings(svga_t *svga)
         return;
 
     if (t2r_native(t2r)) {
+        if (t2r->frame)
+            t2r->frame->mode_n++;
         t2r_native_timings(t2r);
         return;
     }
@@ -4657,6 +4778,9 @@ t2r_vblank_start(svga_t *svga)
         svga->memaddr_latch = t2r->global[G_DB_ADR] & 0x01fffff0 & (VRAM_SIZE - 1);
         svga->fullchange    = svga->monitor->mon_changeframecount;
     }
+
+    if (t2r->frame)
+        t2r_frame_next(t2r);
 
     if (!t2r_native_on(t2r))
         return;
@@ -4911,8 +5035,10 @@ t2r_init(const device_t *info)
     t2r->timing = !!device_get_config_int("timing");
     t2r->chipblend = device_get_config_int("chipblend");
     t2r->log3d  = device_get_config_int("log3d");
-    if (device_get_config_int("log2d"))
-        t2r->log2d = (t2r_log2d_t *) calloc(LOG2D_MAX, sizeof(t2r_log2d_t));
+    if (device_get_config_int("log2d")) {
+        t2r->log2d  = (t2r_log2d_t *) calloc(LOG2D_MAX, sizeof(t2r_log2d_t));
+        t2r->frames = t2r->frame = (t2r_frame_t *) calloc(FRAMES_MAX, sizeof(t2r_frame_t));
+    }
     if (t2r->log3d) {
         t2r->states   = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
         t2r->textures = (t2r_texlog_t *) calloc(MAX_TEXTURES, sizeof(t2r_texlog_t));
@@ -4971,6 +5097,8 @@ t2r_close(void *priv)
     i2c_gpio_close(t2r->i2c);
     t2r_write_states(t2r);
     t2r_log2d_write(t2r);
+    t2r_frames_write(t2r);
+    free(t2r->frames);
     free(t2r->log2d);
     free(t2r->states);
     free(t2r->textures);
@@ -5053,7 +5181,7 @@ static const device_config_t t2r_config[] = {
     },
     {
         .name           = "log2d",
-        .description    = "Log the corner of the desktop with the clock",
+        .description    = "Log 2D drawing (each frame, and the corner with the clock)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
