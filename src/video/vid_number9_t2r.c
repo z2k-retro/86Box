@@ -76,6 +76,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <wchar.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
@@ -88,6 +89,7 @@
 #include <86box/path.h>
 #include <86box/plat.h>
 #include <86box/plat_fallthrough.h>
+#include <86box/thread.h>
 #include <86box/plat_unused.h>
 #include <86box/rom.h>
 #include <86box/timer.h>
@@ -213,6 +215,7 @@
    25.1 Mpixel/s of textured pixels, 184000 triangles of 25 pixels a second.
    Fills run at 774 MB/s. */
 /* Triangles, fitted to timings of probe 5 on a card. */
+#define T2R_SPIN_US 5.0
 #define T2R_TIME_TRI     1.5
 #define T2R_TIME_ROW     0.25  /* per line of pixels, twice that with a texture */
 #define T2R_TIME_PIXEL   0.032
@@ -329,9 +332,16 @@ typedef struct t2r_t {
     struct t2r_texlog_t *textures;
     uint32_t            polls[3][2]; /* FLOW, BUSY, DL_ADR read idle and busy */
 
+    struct t2r_pool_t  *pool;      /* drawing threads */
+    int                 spin;      /* status reads in a row that found it busy */
+    uint64_t            spin_tsc;
+
     void         *i2c;
     void         *ddc;
 } t2r_t;
+
+static void t2r_sync(t2r_t *t2r);
+static void t2r_sync_page(t2r_t *t2r, uint32_t addr, int write);
 
 static video_timings_t timing_t2r_pci = { .type = VIDEO_PCI, .write_b = 2, .write_w = 2, .write_l = 1, .read_b = 20, .read_w = 20, .read_l = 21 };
 
@@ -2381,55 +2391,502 @@ t2r_write_states(t2r_t *t2r)
     t2r_write_textures(t2r);
 }
 
-static void
-t2r_trian(t2r_t *t2r)
-{
+/* Everything needed to draw a triangle, so that it can be done later and by
+   another thread. */
+typedef struct {
     t2r_tri_t  t;
-    t2r_vert_t p[3];
-    double     area;
+    t2r_edge_t e;
     double     ex[3];
     double     ey[3];
     double     ec[3];
     int        incl[3];
     int        rect;
-    int        xmin;
-    int        xmax;
+    int        fast;
+    double     rleft; /* rectangle mode */
+    double     rright;
     int        ymin;
     int        ymax;
+    int64_t    zline;
+    int64_t    dzdx;
+    int64_t    dzdy;
+    /* Registers read while drawing */
+    uint32_t   hith;
+    uint32_t   yon;
+} t2r_job_t;
+
+/* The pixels of a line that belong to the triangle. xs and xend are its ends
+   before clipping. Returns 0 if there are none, and sets clipped. */
+static int
+t2r_job_line(const t2r_job_t *j, int y, int *pxmin, int *pxmax, int *xs, int *xend, int *clipped)
+{
+    double left  = -1.0e9;
+    double right = 1.0e9;
+    int    lincl = 1;
+    int    rincl = 0;
+    int    xmin;
+    int    xmax;
+
+    if (j->rect) {
+        left  = j->rleft;
+        right = j->rright;
+    } else {
+        for (int i = 0; i < 3; i++) {
+            double c = (j->ey[i] * y) + j->ec[i];
+
+            if (j->ex[i] > 0.0) {
+                double e = -c / j->ex[i];
+
+                if ((e > left) || ((e == left) && !j->incl[i])) {
+                    left  = e;
+                    lincl = j->incl[i];
+                }
+            } else if (j->ex[i] < 0.0) {
+                double e = -c / j->ex[i];
+
+                if ((e < right) || ((e == right) && !j->incl[i])) {
+                    right = e;
+                    rincl = j->incl[i];
+                }
+            } else if ((c < 0.0) || ((c == 0.0) && !j->incl[i]))
+                right = left - 2.0;
+        }
+    }
+    if (right < left)
+        return 0;
+
+    xmin = (int) ceil(left);
+    if ((xmin == left) && !lincl)
+        xmin++;
+    xmax = (int) floor(right);
+    if ((xmax == right) && !rincl)
+        xmax--;
+
+    *xs   = xmin;
+    *xend = xmax;
+    if (j->t.d.clip == 2) {
+        if ((xmin < j->t.d.x0) || (xmax > j->t.d.x1))
+            *clipped = 1;
+        xmin = MAX(xmin, j->t.d.x0);
+        xmax = MIN(xmax, j->t.d.x1);
+    }
+    *pxmin = MAX(xmin, LIM_3D_MIN);
+    *pxmax = MIN(xmax, LIM_3D_MAX);
+    return *pxmax >= *pxmin;
+}
+
+/* Draw every step-th line from the first one that is n modulo step. */
+static void
+t2r_job_draw(t2r_t *t2r, t2r_job_t *j, int n, int step)
+{
+    t2r_tri_t *t       = &j->t;
+    t2r_edge_t e       = j->e;
+    int        clipped = 0;
+
+    for (int y = j->ymin; y <= j->ymax; y++) {
+        double  v[NVALS];
+        int64_t zline = j->zline + (j->dzdy * (y - j->ymin));
+        int     xmin;
+        int     xmax;
+        int     xs;
+        int     xend;
+
+        if ((step > 1) && ((((unsigned) y) % (unsigned) step) != (unsigned) n))
+            continue;
+        if (!t2r_job_line(j, y, &xmin, &xmax, &xs, &xend, &clipped))
+            continue;
+        for (int i = 0; i < NVALS; i++)
+            v[i] = t->v0[i] + (t->dy[i] * y) + (t->dx[i] * xmin);
+        if (!j->rect)
+            t2r_edge_walk(t, &e, y, xmin, v);
+        v[VLEFT] = xend - xmin;
+        if (j->fast) {
+            t2r_span(t2r, t, xmin, xmax, y, v);
+            continue;
+        }
+
+        for (int x = xmin; x <= xmax; x++) {
+            uint32_t base;
+
+            if (t2r_base_colour(t2r, t, x, y, &base))
+                t2r_pixel_3d(t2r, t, x, y, v, zline + (j->dzdx * (x - xs)), base);
+            for (int i = 0; i < NVALS; i++)
+                v[i] += t->dx[i];
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing threads                                                    */
+/* ------------------------------------------------------------------ */
+/* Every thread goes through all triangles in order and draws its own share
+   of the lines, so the result does not depend on their number. For each
+   4 KB of video memory the pool remembers the last triangle that reads or
+   writes it; whoever needs that memory otherwise waits for that triangle. */
+#define T2R_MAX_THREADS 4
+#define T2R_JOBS        2048
+#define T2R_PAGES       (VRAM_SIZE >> 12)
+
+typedef struct {
+    struct t2r_pool_t *pool;
+    int                n;
+    thread_t          *thread;
+    event_t           *wake;
+    atomic_int         asleep;
+    _Atomic uint64_t   done; /* triangles finished */
+    t2r_t             *ctx;  /* what the pixel functions look at */
+} t2r_worker_t;
+
+typedef struct t2r_pool_t {
+    int              count;
+    atomic_int       quit;
+    atomic_int       waiting; /* the emulation waits for a triangle */
+    event_t         *finished;
+    _Atomic uint64_t queued;
+    uint64_t         known; /* all up to here are known to be finished */
+    uint64_t         page_tex[T2R_PAGES];
+    uint64_t         page_col[T2R_PAGES];
+    uint64_t         page_z[T2R_PAGES];
+    /* Lines only stay in order while the buffers keep their layout. */
+    uint32_t         col_cfg[3];
+    uint32_t         z_cfg[3];
+    uint64_t         since;
+    int64_t          range[4]; /* colour and depth used in this layout */
+    t2r_worker_t     w[T2R_MAX_THREADS];
+    t2r_job_t        jobs[T2R_JOBS];
+} t2r_pool_t;
+
+static void
+t2r_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+static uint64_t
+t2r_pool_done(t2r_pool_t *pool)
+{
+    uint64_t done = atomic_load(&pool->w[0].done);
+
+    for (int i = 1; i < pool->count; i++) {
+        uint64_t d = atomic_load(&pool->w[i].done);
+
+        done = MIN(done, d);
+    }
+    pool->known = done;
+    return done;
+}
+
+/* Wait until triangle n has been drawn. */
+static void
+t2r_pool_wait(t2r_pool_t *pool, uint64_t n)
+{
+    /* A triangle that was drawn directly leaves its number behind. */
+    n = MIN(n, atomic_load(&pool->queued));
+    if (pool->known >= n)
+        return;
+    for (int i = 0; i < 2000; i++) {
+        if (t2r_pool_done(pool) >= n)
+            return;
+        t2r_relax();
+    }
+    atomic_store(&pool->waiting, 1);
+    while (t2r_pool_done(pool) < n) {
+        thread_wait_event(pool->finished, -1);
+        thread_reset_event(pool->finished);
+    }
+    atomic_store(&pool->waiting, 0);
+}
+
+static void
+t2r_sync(t2r_t *t2r)
+{
+    if (t2r->pool)
+        t2r_pool_wait(t2r->pool, atomic_load(&t2r->pool->queued));
+}
+
+/* Before the CPU touches video memory */
+static void
+t2r_sync_page(t2r_t *t2r, uint32_t addr, int write)
+{
+    t2r_pool_t *pool = t2r->pool;
+    uint32_t    page = (addr & (VRAM_SIZE - 1)) >> 12;
+    uint64_t    n;
+
+    if (!pool)
+        return;
+    n = MAX(pool->page_col[page], pool->page_z[page]);
+    if (write)
+        n = MAX(n, pool->page_tex[page]);
+    t2r_pool_wait(pool, n);
+}
+
+static void
+t2r_worker(void *param)
+{
+    t2r_worker_t *w    = (t2r_worker_t *) param;
+    t2r_pool_t   *pool = w->pool;
+    t2r_t        *ctx  = w->ctx;
+    uint64_t      done = 0;
+
+    while (1) {
+        t2r_job_t *j;
+
+        for (int i = 0; (i < 4000) && (atomic_load(&pool->queued) == done); i++)
+            t2r_relax();
+        while (atomic_load(&pool->queued) == done) {
+            if (atomic_load(&pool->quit))
+                return;
+            atomic_store(&w->asleep, 1);
+            if ((atomic_load(&pool->queued) == done) && !atomic_load(&pool->quit))
+                thread_wait_event(w->wake, -1);
+            thread_reset_event(w->wake);
+            atomic_store(&w->asleep, 0);
+        }
+
+        j = &pool->jobs[done % T2R_JOBS];
+        ctx->de[DE_HITH]   = j->hith;
+        ctx->de[DE_YON]    = j->yon;
+        ctx->de[DE_ACNTRL] = j->t.acn;
+        ctx->de[DE_ALPHA]  = j->t.alpha;
+        t2r_job_draw(ctx, j, w->n, pool->count);
+
+        done++;
+        atomic_store(&w->done, done);
+        if (atomic_load(&pool->waiting))
+            thread_set_event(pool->finished);
+    }
+}
+
+/* Note that triangle n uses this memory, after waiting for any earlier one
+   that uses it in a way that the threads would not keep in order. */
+static void
+t2r_pool_range(t2r_pool_t *pool, uint64_t *pages, uint32_t addr, uint32_t len, uint64_t n)
+{
+    uint32_t first = addr >> 12;
+    uint32_t last  = (addr + len) >> 12;
+
+    if ((last - first) >= T2R_PAGES)
+        last = first + T2R_PAGES - 1;
+    for (uint32_t i = first; i <= last; i++) {
+        uint32_t page = i & (T2R_PAGES - 1);
+
+        if (pages == pool->page_tex)
+            t2r_pool_wait(pool, MAX(pool->page_col[page], pool->page_z[page]));
+        else {
+            if (pool->page_tex[page] != n)
+                t2r_pool_wait(pool, pool->page_tex[page]);
+            /* Drawn with another layout */
+            if (pool->page_col[page] <= pool->since)
+                t2r_pool_wait(pool, pool->page_col[page]);
+            if (pool->page_z[page] <= pool->since)
+                t2r_pool_wait(pool, pool->page_z[page]);
+        }
+        pages[page] = n;
+    }
+}
+
+/* Bytes that all lines between two others cover */
+static void
+t2r_extent(uint32_t org, int ptch, int bytes, const t2r_job_t *j, int xmin, int xmax, int64_t *lo, int64_t *hi)
+{
+    int64_t a = (int64_t) org + ((int64_t) j->ymin * ptch);
+    int64_t b = (int64_t) org + ((int64_t) j->ymax * ptch);
+
+    *lo = MIN(a, b) + ((int64_t) xmin * bytes);
+    *hi = MAX(a, b) + ((int64_t) xmax * bytes) + bytes - 1;
+}
+
+/* Hand a triangle to the threads. Returns 0 if it has to be drawn here. */
+static int
+t2r_pool_add(t2r_t *t2r, const t2r_job_t *job, int xmin, int xmax)
+{
+    t2r_pool_t      *pool = t2r->pool;
+    const t2r_tri_t *t    = &job->t;
+    const int        ze   = !!(t->c3d & C3D_ZE);
+    uint64_t         n;
+    int64_t          clo;
+    int64_t          chi;
+    int64_t          zlo = 0;
+    int64_t          zhi = 0;
+    uint32_t         ccfg[3];
+    uint32_t         zcfg[3] = { t->zorg, t->zptch, t->zbytes };
+
+    if (!pool || !job->fast || t2r->log3d)
+        return 0;
+
+    ccfg[0] = t2r_dest(&t->d, 0, 0);
+    ccfg[1] = t2r_dest(&t->d, 0, 1) - ccfg[0];
+    ccfg[2] = t->d.bytes;
+    t2r_extent(ccfg[0], (int) ccfg[1], t->d.bytes, job, xmin, xmax, &clo, &chi);
+    if (ze)
+        t2r_extent(t->zorg, (int) t->zptch, t->zbytes, job, xmin, xmax, &zlo, &zhi);
+    /* Odd layouts: lines that overlap, colour in the depth buffer, or
+       anything that leaves the memory. */
+    if ((clo < 0) || (chi >= VRAM_SIZE) || (zlo < 0) || (zhi >= VRAM_SIZE) || (ze && (clo <= zhi) && (zlo <= chi)))
+        return 0;
+    if ((job->ymax > job->ymin) && ((abs((int) ccfg[1]) < ((xmax - xmin + 1) * t->d.bytes)) || (ze && (abs((int) t->zptch) < ((xmax - xmin + 1) * t->zbytes)))))
+        return 0;
+
+    n = atomic_load(&pool->queued) + 1;
+    if (n > T2R_JOBS)
+        t2r_pool_wait(pool, n - T2R_JOBS);
+    if (memcmp(ccfg, pool->col_cfg, sizeof(ccfg)) || (ze && memcmp(zcfg, pool->z_cfg, sizeof(zcfg)))) {
+        memcpy(pool->col_cfg, ccfg, sizeof(ccfg));
+        if (ze)
+            memcpy(pool->z_cfg, zcfg, sizeof(zcfg));
+        pool->since    = n - 1;
+        pool->range[0] = pool->range[2] = VRAM_SIZE;
+        pool->range[1] = pool->range[3] = -1;
+    }
+    pool->range[0] = MIN(pool->range[0], clo);
+    pool->range[1] = MAX(pool->range[1], chi);
+    if (ze) {
+        pool->range[2] = MIN(pool->range[2], zlo);
+        pool->range[3] = MAX(pool->range[3], zhi);
+    }
+    if ((pool->range[0] <= pool->range[3]) && (pool->range[2] <= pool->range[1]))
+        return 0;
+
+    if (t->tex & TEX_TM) {
+        int maps = (t->tex & TEX_MM) ? t->mmn : 0;
+
+        for (int l = 0; l <= maps; l++) {
+            uint32_t h = (t->hlog > l) ? (1U << (t->hlog - l)) : 1;
+            uint32_t w = (t->wlog > l) ? (1U << (t->wlog - l)) : 1;
+
+            if (t->tptch >= VRAM_SIZE)
+                return 0;
+            t2r_pool_range(pool, pool->page_tex, t->lod[l] & (VRAM_SIZE - 1), ((h - 1) * t->tptch) + (w * (t->bpt >> 3)), n);
+        }
+    }
+    for (int y = job->ymin; y <= job->ymax; y++) {
+        uint32_t a = ccfg[0] + (y * (int) ccfg[1]) + (xmin * t->d.bytes);
+
+        t2r_pool_range(pool, pool->page_col, a, ((xmax - xmin + 1) * t->d.bytes) - 1, n);
+        if (ze) {
+            a = t->zorg + (y * (int) t->zptch) + (xmin * t->zbytes);
+            t2r_pool_range(pool, pool->page_z, a, ((xmax - xmin + 1) * t->zbytes) - 1, n);
+        }
+    }
+    /* A page that two of these share is only a problem if a texture is one of
+       them: it could be read before or after it changes. */
+    if (t->tex & TEX_TM) {
+        for (int64_t a = clo & ~0xfffLL; a <= chi; a += 0x1000) {
+            if ((pool->page_tex[a >> 12] == n) && (pool->page_col[a >> 12] == n))
+                goto here;
+        }
+        for (int64_t a = zlo & ~0xfffLL; ze && (a <= zhi); a += 0x1000) {
+            if ((pool->page_tex[a >> 12] == n) && (pool->page_z[a >> 12] == n))
+                goto here;
+        }
+    }
+
+    pool->jobs[(n - 1) % T2R_JOBS]      = *job;
+    pool->jobs[(n - 1) % T2R_JOBS].hith = t2r->de[DE_HITH];
+    pool->jobs[(n - 1) % T2R_JOBS].yon  = t2r->de[DE_YON];
+    atomic_store(&pool->queued, n);
+    for (int i = 0; i < pool->count; i++) {
+        if (atomic_load(&pool->w[i].asleep))
+            thread_set_event(pool->w[i].wake);
+    }
+    return 1;
+
+here:
+    /* The pages carry a number that is not taken; the next triangle has it. */
+    return 0;
+}
+
+static void
+t2r_pool_close(t2r_t *t2r)
+{
+    t2r_pool_t *pool = t2r->pool;
+
+    if (!pool)
+        return;
+    t2r_sync(t2r);
+    atomic_store(&pool->quit, 1);
+    for (int i = 0; i < pool->count; i++) {
+        thread_set_event(pool->w[i].wake);
+        thread_wait(pool->w[i].thread);
+        thread_destroy_event(pool->w[i].wake);
+        free(pool->w[i].ctx);
+    }
+    thread_destroy_event(pool->finished);
+    free(pool);
+    t2r->pool = NULL;
+}
+
+static void
+t2r_pool_init(t2r_t *t2r, int count)
+{
+    t2r_pool_t *pool;
+
+    if (count < 1)
+        return;
+    pool            = (t2r_pool_t *) calloc(1, sizeof(t2r_pool_t));
+    pool->count     = MIN(count, T2R_MAX_THREADS);
+    pool->finished  = thread_create_event();
+    for (int i = 0; i < pool->count; i++) {
+        t2r_worker_t *w = &pool->w[i];
+
+        w->pool                  = pool;
+        w->n                     = i;
+        w->wake                  = thread_create_event();
+        w->ctx                   = (t2r_t *) calloc(1, sizeof(t2r_t));
+        w->ctx->svga.vram        = t2r->svga.vram;
+        w->ctx->svga.changedvram = t2r->svga.changedvram;
+        w->ctx->svga.monitor     = t2r->svga.monitor;
+        w->ctx->chipblend        = t2r->chipblend;
+    }
+    t2r->pool = pool;
+    for (int i = 0; i < pool->count; i++)
+        pool->w[i].thread = thread_create(t2r_worker, &pool->w[i]);
+}
+
+static void
+t2r_trian(t2r_t *t2r)
+{
+    t2r_job_t  job;
+    t2r_tri_t *t = &job.t;
+    t2r_vert_t p[3];
+    double     area;
     double     lo;
     double     hi;
-    int64_t    zline = 0;
-    int64_t    dzdx  = 0;
-    int64_t    dzdy  = 0;
-    int        fast;
+    int        xlo    = LIM_3D_MAX;
+    int        xhi    = LIM_3D_MIN;
+    int        yfirst = LIM_3D_MAX;
+    int        ylast  = LIM_3D_MIN;
     uint32_t   pixels = 0;
     uint32_t   rows   = 0;
-    t2r_edge_t e;
 
-    t2r_setup_3d(t2r, &t);
+    t2r_setup_3d(t2r, t);
     for (int i = 0; i < 3; i++) {
-        t2r_load_vertex(t2r, &t, &p[i], 1 + (i << 3));
+        t2r_load_vertex(t2r, t, &p[i], 1 + (i << 3));
         if ((fabs(p[i].x) > 32767.0) || (fabs(p[i].y) > 32767.0))
             return;
     }
 
-    fast = t2r_span_ok(&t) && !t2r->slow_path;
+    job.fast = t2r_span_ok(t) && !t2r->slow_path;
 
     area = ((p[1].x - p[0].x) * (p[2].y - p[0].y)) - ((p[2].x - p[0].x) * (p[1].y - p[0].y));
     if (area == 0.0)
         return;
-    rect = !!(t.c3d & C3D_RT);
+    job.rect = !!(t->c3d & C3D_RT);
 
     for (int i = 0; i < NVALS; i++) {
         double d1 = p[1].v[i] - p[0].v[i];
         double d2 = p[2].v[i] - p[0].v[i];
 
-        t.dx[i] = ((d1 * (p[2].y - p[0].y)) - (d2 * (p[1].y - p[0].y))) / area;
-        t.dy[i] = ((d2 * (p[1].x - p[0].x)) - (d1 * (p[2].x - p[0].x))) / area;
-        t.v0[i] = p[0].v[i] - (t.dx[i] * p[0].x) - (t.dy[i] * p[0].y);
+        t->dx[i] = ((d1 * (p[2].y - p[0].y)) - (d2 * (p[1].y - p[0].y))) / area;
+        t->dy[i] = ((d2 * (p[1].x - p[0].x)) - (d1 * (p[2].x - p[0].x))) / area;
+        t->v0[i] = p[0].v[i] - (t->dx[i] * p[0].x) - (t->dy[i] * p[0].y);
     }
 
-    t2r_edge_setup(&t, p, &e);
+    t2r_edge_setup(t, p, &job.e);
+    t->dx[VLEFT] = -1.0;
 
     /* Edge functions, positive inside, with the top-left rule on zero. */
     for (int i = 0; i < 3; i++) {
@@ -2437,131 +2894,82 @@ t2r_trian(t2r_t *t2r)
         const t2r_vert_t *b = &p[(i + 1) % 3];
         double            s = (area > 0.0) ? 1.0 : -1.0;
 
-        ex[i]   = (a->y - b->y) * s;
-        ey[i]   = (b->x - a->x) * s;
-        ec[i]   = -((ex[i] * a->x) + (ey[i] * a->y));
-        incl[i] = (ex[i] > 0.0) || ((ex[i] == 0.0) && (ey[i] > 0.0));
+        job.ex[i]   = (a->y - b->y) * s;
+        job.ey[i]   = (b->x - a->x) * s;
+        job.ec[i]   = -((job.ex[i] * a->x) + (job.ey[i] * a->y));
+        job.incl[i] = (job.ex[i] > 0.0) || ((job.ex[i] == 0.0) && (job.ey[i] > 0.0));
     }
 
     lo = MIN(p[0].y, MIN(p[1].y, p[2].y));
     hi = MAX(p[0].y, MAX(p[1].y, p[2].y));
-    if (rect) {
+    if (job.rect) {
+        double x3 = p[1].x + p[2].x - p[0].x;
         double y3 = p[1].y + p[2].y - p[0].y;
 
-        lo = MIN(lo, y3);
-        hi = MAX(hi, y3);
+        lo         = MIN(lo, y3);
+        hi         = MAX(hi, y3);
+        job.rleft  = MIN(MIN(p[0].x, p[1].x), MIN(p[2].x, x3));
+        job.rright = MAX(MAX(p[0].x, p[1].x), MAX(p[2].x, x3));
     }
-    ymin = (int) ceil(lo);
-    ymax = (int) ceil(hi) - 1;
-    if (t.d.clip == 2) {
-        if ((ymin < t.d.y0) || (ymax > t.d.y1))
+    job.ymin = (int) ceil(lo);
+    job.ymax = (int) ceil(hi) - 1;
+    if (t->d.clip == 2) {
+        if ((job.ymin < t->d.y0) || (job.ymax > t->d.y1))
             t2r->clipped = 1;
-        ymin = MAX(ymin, t.d.y0);
-        ymax = MIN(ymax, t.d.y1);
+        job.ymin = MAX(job.ymin, t->d.y0);
+        job.ymax = MIN(job.ymax, t->d.y1);
     }
     /* Nothing sensible lies outside these; without a limit a wild triangle
        would hold up the emulator for a billion pixels. */
-    ymin = MAX(ymin, LIM_3D_MIN);
-    ymax = MIN(ymax, LIM_3D_MAX);
+    job.ymin = MAX(job.ymin, LIM_3D_MIN);
+    job.ymax = MIN(job.ymax, LIM_3D_MAX);
 
-    if ((t.c3d & C3D_ZE) && (t.zmax == 0xffffffff)) {
-        zline = t2r_cp_z(t2r, 0);
-        dzdx  = t2r_cp_z(t2r, 2);
-        dzdy  = t2r_cp_z(t2r, 4);
-        zline += dzdy * (ymin - (int) ceil(lo));
+    job.zline = 0;
+    job.dzdx  = 0;
+    job.dzdy  = 0;
+    if ((t->c3d & C3D_ZE) && (t->zmax == 0xffffffff)) {
+        job.zline = t2r_cp_z(t2r, 0);
+        job.dzdx  = t2r_cp_z(t2r, 2);
+        job.dzdy  = t2r_cp_z(t2r, 4);
+        job.zline += job.dzdy * (job.ymin - (int) ceil(lo));
     }
 
-    for (int y = ymin; y <= ymax; y++, zline += dzdy) {
-        double left  = -1.0e9;
-        double right = 1.0e9;
-        int    lincl = 1;
-        int    rincl = 0;
-        double v[NVALS];
+    /* What it takes on the card is known without drawing it. */
+    for (int y = job.ymin; y <= job.ymax; y++) {
+        int xmin;
+        int xmax;
+        int xs;
+        int xend;
 
-        if (rect) {
-            double x3 = p[1].x + p[2].x - p[0].x;
-
-            left  = MIN(MIN(p[0].x, p[1].x), MIN(p[2].x, x3));
-            right = MAX(MAX(p[0].x, p[1].x), MAX(p[2].x, x3));
-        } else {
-            for (int i = 0; i < 3; i++) {
-                double c = (ey[i] * y) + ec[i];
-
-                if (ex[i] > 0.0) {
-                    double e = -c / ex[i];
-
-                    if ((e > left) || ((e == left) && !incl[i])) {
-                        left  = e;
-                        lincl = incl[i];
-                    }
-                } else if (ex[i] < 0.0) {
-                    double e = -c / ex[i];
-
-                    if ((e < right) || ((e == right) && !incl[i])) {
-                        right = e;
-                        rincl = incl[i];
-                    }
-                } else if ((c < 0.0) || ((c == 0.0) && !incl[i]))
-                    right = left - 2.0;
-            }
-        }
-        if (right < left)
+        if (!t2r_job_line(&job, y, &xmin, &xmax, &xs, &xend, &t2r->clipped))
             continue;
+        pixels += xmax - xmin + 1;
+        rows++;
+        xlo    = MIN(xlo, xmin);
+        xhi    = MAX(xhi, xmax);
+        yfirst = MIN(yfirst, y);
+        ylast  = y;
+    }
 
-        xmin = (int) ceil(left);
-        if ((xmin == left) && !lincl)
-            xmin++;
-        xmax = (int) floor(right);
-        if ((xmax == right) && !rincl)
-            xmax--;
-
-        {
-            int xs   = xmin;
-            int xend = xmax;
-
-            if (t.d.clip == 2) {
-                if ((xmin < t.d.x0) || (xmax > t.d.x1))
-                    t2r->clipped = 1;
-                xmin = MAX(xmin, t.d.x0);
-                xmax = MIN(xmax, t.d.x1);
-            }
-            xmin = MAX(xmin, LIM_3D_MIN);
-            xmax = MIN(xmax, LIM_3D_MAX);
-            if (xmax < xmin)
-                continue;
-            for (int i = 0; i < NVALS; i++)
-                v[i] = t.v0[i] + (t.dy[i] * y) + (t.dx[i] * xmin);
-            if (!rect)
-                t2r_edge_walk(&t, &e, y, xmin, v);
-            v[VLEFT]    = xend - xmin;
-            t.dx[VLEFT] = -1.0;
-            pixels += xmax - xmin + 1;
-            rows++;
-            if (fast) {
-                t2r_span(t2r, &t, xmin, xmax, y, v);
-                continue;
-            }
-
-            for (int x = xmin; x <= xmax; x++) {
-                uint32_t base;
-
-                if (t2r_base_colour(t2r, &t, x, y, &base))
-                    t2r_pixel_3d(t2r, &t, x, y, v, zline + (dzdx * (x - xs)), base);
-                for (int i = 0; i < NVALS; i++)
-                    v[i] += t.dx[i];
-            }
+    if (rows) {
+        job.zline += job.dzdy * (yfirst - job.ymin);
+        job.ymin = yfirst;
+        job.ymax = ylast;
+        if (!t2r_pool_add(t2r, &job, xlo, xhi)) {
+            t2r_sync(t2r);
+            t2r_job_draw(t2r, &job, 0, 1);
         }
     }
 
     {
-        int    tm  = !!(t.tex & TEX_TM);
-        double pix = T2R_TIME_PIXEL + (tm ? T2R_TIME_TEXTURE : 0.0) + ((tm && (t.d.bytes == 4) && (t.acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0);
+        int    tm  = !!(t->tex & TEX_TM);
+        double pix = T2R_TIME_PIXEL + (tm ? T2R_TIME_TEXTURE : 0.0) + ((tm && (t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0);
 
         t2r->work += T2R_TIME_TRI + (rows * T2R_TIME_ROW * (tm ? 2.0 : 1.0)) + (pixels * pix);
     }
     if (t2r->log3d) {
-        t2r_log_state(t2r, &t, p, pixels);
-        t2r_log_texture(t2r, &t, p, pixels);
+        t2r_log_state(t2r, t, p, pixels);
+        t2r_log_texture(t2r, t, p, pixels);
     }
 }
 
@@ -2663,6 +3071,8 @@ t2r_command(t2r_t *t2r)
 
     t2r->clipped = 0;
     t2r->xfer    = 0;
+    if ((opc != OPC_NOOP) && (opc != OPC_INV_TEX) && (opc != OPC_LINE_3D) && (opc != OPC_TRIAN_3D))
+        t2r_sync(t2r);
 
     switch (opc) {
         case OPC_NOOP:
@@ -2708,9 +3118,10 @@ t2r_command_3d(t2r_t *t2r)
     t2r->clipped = 0;
     if (opc == OPC_TRIAN_3D)
         t2r_trian(t2r);
-    else if (opc == OPC_LINE_3D)
+    else if (opc == OPC_LINE_3D) {
+        t2r_sync(t2r);
         t2r_line_3d(t2r);
-    else
+    } else
         t2r_log("T2R: opcode %02X triggered through 3D_TRIG\n", opc);
     t2r_command_done(t2r);
 }
@@ -2742,6 +3153,26 @@ static __inline int
 t2r_busy(const t2r_t *t2r)
 {
     return t2r->timing && (tsc < t2r->busy_until);
+}
+
+/* A status read found the engine busy until the given time. A program that
+   does nothing but ask again would get the same answer until then, so time
+   passes in larger steps: running such a loop millions of times a second
+   costs the host far more than it is worth. */
+static void
+t2r_spin(t2r_t *t2r, int busy, uint64_t until)
+{
+    if (!busy) {
+        t2r->spin = 0;
+        return;
+    }
+    if ((++t2r->spin > 3) && (tsc != t2r->spin_tsc) && (until > tsc)) {
+        uint64_t left = until - tsc;
+        uint64_t most = t2r_us(T2R_SPIN_US);
+
+        cycles -= (int) MIN(left, most);
+        t2r->spin_tsc = tsc;
+    }
 }
 
 static void
@@ -2811,6 +3242,7 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
             return (t2r->de[DE_PCTRL] & 0xffff) | (t2r->lpat_len << 16) | (t2r->lpat_max << 21) | (t2r->lpat_pos << 24) | ((uint32_t) t2r->lpat_scale << 29);
         case DE_FLOW:
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
+            t2r_spin(t2r, !t2r->xfer && t2r_busy(t2r), t2r->busy_until);
             /* Bit 3 stays clear during a host transfer (measured), although
                the manual makes it the signal that data can be taken. */
             return (t2r->xfer ? 0x01 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
@@ -2818,6 +3250,7 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
             /* Not ready for a new command, because one waits already. */
             busy = t2r->timing && (tsc < t2r->list_start);
             t2r->polls[1][busy]++;
+            t2r_spin(t2r, busy, t2r->list_start);
             return busy;
         case DE_CMD_3D:
             return cmd;
@@ -2839,9 +3272,11 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
             /* Bit 30: one list runs and another waits. */
             busy = t2r->timing && (tsc < t2r->list_start);
             t2r->polls[2][busy]++;
+            t2r_spin(t2r, busy, t2r->list_start);
             return (t2r->de[DE_DL_ADR] & ~0x40000000) | (busy ? 0x40000000 : 0);
         case DE_DL_CNTRL:
             /* Only the status bits read back; bit 10 is "stopped". */
+            t2r_spin(t2r, t2r_busy(t2r), t2r->busy_until);
             if (t2r_busy(t2r))
                 return 0;
             return t2r->dl_used ? 0x00000400 : 0x0001fc70;
@@ -2872,7 +3307,8 @@ t2r_de_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
     else if ((reg >= DE_CP0) && (reg <= (DE_CP0 + 4)))
         reg += DE_XY0 - DE_CP0;
 
-    old = t2r->de[reg];
+    t2r->spin = 0;
+    old       = t2r->de[reg];
     switch (reg) {
         case DE_FLOW:
         case DE_BUSY:
@@ -3323,6 +3759,10 @@ t2r_mem_read(t2r_t *t2r, uint32_t addr, int bytes)
     int      sel = t2r_decode(t2r, addr);
     uint32_t ret = 0xffffffff;
 
+    /* The processor waits for the answer to a register read. */
+    if ((sel != SEL_MW0) && (sel != SEL_MW1))
+        cycles -= pci_nonburst_time + pci_burst_time;
+
     switch (sel) {
         case SEL_G:
             ret = t2r_global_read(t2r, addr) >> ((addr & 3) << 3);
@@ -3345,6 +3785,7 @@ t2r_mem_read(t2r_t *t2r, uint32_t addr, int bytes)
                 if ((t2r->mw[win][MW_CTRL] >> 4) & 3)
                     break; /* virtual buffer, which this board does not have, or off */
                 addr = t2r_mw_offset(t2r, win, addr);
+                t2r_sync_page(t2r, addr, 0);
                 if (hdf)
                     ret = t2r_hdf(t2r_vram_r32(t2r, addr), hdf) >> ((addr & 3) << 3);
                 else
@@ -3402,6 +3843,7 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
                 if ((t2r->mw[win][MW_CTRL] >> 24) & 3)
                     break;
                 addr = t2r_mw_offset(t2r, win, addr);
+                t2r_sync_page(t2r, addr, 1);
                 if (hdf || (pl != 0xffffffff)) {
                     data = t2r_hdf(data, hdf);
                     mask = t2r_hdf(mask, hdf) & pl;
@@ -3780,6 +4222,8 @@ t2r_vblank_start(svga_t *svga)
     t2r_t *t2r = (t2r_t *) svga->priv;
 
     if (t2r->db_pending) {
+        /* Never show a picture that is not finished. */
+        t2r_sync(t2r);
         t2r->db_pending     = 0;
         svga->memaddr_latch = t2r->global[G_DB_ADR] & 0x01fffff0 & (VRAM_SIZE - 1);
         svga->fullchange    = svga->monitor->mon_changeframecount;
@@ -3987,6 +4431,7 @@ t2r_reset(void *priv)
 {
     t2r_t *t2r = (t2r_t *) priv;
 
+    t2r_sync(t2r);
     t2r->pci_command = 0;
     memset(t2r->bar, 0x00, sizeof(t2r->bar));
     memset(t2r->rbase, 0x00, sizeof(t2r->rbase));
@@ -4059,6 +4504,7 @@ t2r_init(const device_t *info)
     svga->dac_hwcursor_draw = ibm_rgb528_hwcursor_draw;
     svga->decode_mask       = VRAM_SIZE - 1;
     svga->vblank_start      = t2r_vblank_start;
+    t2r_pool_init(t2r, device_get_config_int("threads"));
 
     mem_mapping_add(&t2r->reg_mapping, 0, 0, t2r_readb, t2r_readw, t2r_readl, t2r_writeb, t2r_writew, t2r_writel,
                     NULL, MEM_MAPPING_EXTERNAL, t2r);
@@ -4089,6 +4535,7 @@ t2r_close(void *priv)
 {
     t2r_t *t2r = (t2r_t *) priv;
 
+    t2r_pool_close(t2r);
     ddc_close(t2r->ddc);
     i2c_gpio_close(t2r->i2c);
     t2r_write_states(t2r);
@@ -4132,15 +4579,32 @@ static const device_config_t t2r_config[] = {
         .bios           = { { 0 } }
     },
     {
-        /* Authentic, but off by default: see t2r_blend_chip(). */
+        /* See t2r_blend_chip(). On, because this is about the real card. */
         .name           = "chipblend",
         .description    = "Authentic chip faults (dark or missing scenery, damaged textures)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
-        .default_int    = 0,
+        .default_int    = 1,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "threads",
+        .description    = "Render threads",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 2,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "None", .value = 0 },
+            { .description = "1",    .value = 1 },
+            { .description = "2",    .value = 2 },
+            { .description = "4",    .value = 4 },
+            { .description = ""                 }
+        },
         .bios           = { { 0 } }
     },
     {
