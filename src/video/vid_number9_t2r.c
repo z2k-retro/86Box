@@ -211,23 +211,55 @@
 #define OPC_INV_TEX      0x0a
 #define OPC_LD_TPAL      0x0b
 
-/* Measured by benchmarks on a real board (Final Reality, 3DMark 99): 24.6 to
-   25.1 Mpixel/s of textured pixels, 184000 triangles of 25 pixels a second.
-   Fills run at 774 MB/s. */
-/* Triangles, fitted to timings of probe 5 on a card. */
-#define T2R_SPIN_US 5.0
-#define T2R_TIME_TRI     1.5
-#define T2R_TIME_ROW     0.25  /* per line of pixels, twice that with a texture */
-#define T2R_TIME_PIXEL   0.032
-#define T2R_TIME_TEXTURE 0.0065
-#define T2R_TIME_BLEND32 0.006
-#define T2R_TIME_FILL    (1.0 / 774.0)
-#define T2R_TIME_CMD     0.3
-/* 2D, measured with probe 4 on a card: us per byte and per line. */
-#define T2R_TIME_COPY    (1.0 / 265.0)
-#define T2R_TIME_COPYDST (1.0 / 190.0)
-#define T2R_TIME_DST     (1.0 / 350.0)
-#define T2R_TIME_LINE    0.2
+/* Times in us, measured with probe 8 on a real card: long display lists of one
+   command, so that nothing but the chip is in them. A triangle takes TRI, and
+   for each line ROW and each pixel PIXEL. */
+#define T2R_SPIN_US      5.0
+#define T2R_TIME_TRI     1.0
+#define T2R_TIME_ROW     0.219
+#define T2R_TIME_ROW_Z   0.077  /* more, with depth but no texture */
+#define T2R_TIME_ROW_T   0.635  /* instead, with a texture */
+#define T2R_TIME_PIXEL   0.03125
+#define T2R_TIME_PIXEL_T 0.0355
+#define T2R_TIME_BLEND32 0.004
+/* 2D lines: per pixel, and more for each step to another row. */
+#define T2R_TIME_LINE    0.39
+#define T2R_TIME_LINE_P  0.03125
+#define T2R_TIME_LINE_Y  0.016
+#define T2R_TIME_LINE_Y4 0.0293 /* at 32 bpp */
+/* Reading an entry of a display list, and each register that it sets. */
+#define T2R_TIME_LIST    0.245
+#define T2R_TIME_LIST_R  0.095
+
+/* 2D areas: a start, and for each row a time that depends on its bytes. The
+   rows are what the card needed, with straight lines in between. */
+typedef struct {
+    int    bytes;
+    double us;
+} t2r_row_time_t;
+
+enum { T2R_2D_FILL = 0, T2R_2D_BLOCK, T2R_2D_DST, T2R_2D_COPY, T2R_2D_COPYDST, T2R_2D_STIPPLE };
+
+static const double t2r_2d_start[] = { 0.31, 0.43, 0.31, 0.34, 0.34, 0.47 };
+
+static const t2r_row_time_t t2r_2d_row[][8] = {
+    { { 0, 0.250 }, { 180, 0.250 }, { 256, 0.340 }, { 512, 0.671 }, { 1024, 1.338 }, { 2560, 3.315 } },
+    { { 0, 0.219 }, { 1070, 0.219 }, { 1280, 0.234 }, { 2560, 0.523 } },
+    { { 0, 0.250 }, { 60, 0.250 }, { 132, 0.539 }, { 256, 0.742 }, { 512, 1.483 }, { 1280, 3.662 }, { 2560, 7.324 } },
+    { { 0, 0.5187 }, { 66, 0.5187 }, { 128, 0.742 }, { 132, 0.943 }, { 256, 1.372 }, { 512, 2.199 }, { 1024, 4.060 }, { 2560, 9.675 } },
+    { { 0, 0.5187 }, { 66, 0.5187 }, { 132, 1.129 }, { 256, 1.718 }, { 512, 2.893 }, { 1280, 7.000 }, { 2560, 13.487 } },
+    { { 0, 0.524 }, { 256, 0.544 }, { 512, 0.881 }, { 1024, 1.555 } }
+};
+
+static double
+t2r_2d_time(int kind, int bytes, int rows)
+{
+    const t2r_row_time_t *t = t2r_2d_row[kind];
+
+    while (t[2].bytes && (bytes > t[1].bytes))
+        t++;
+    return t2r_2d_start[kind] + (rows * (t[0].us + (((double) (bytes - t[0].bytes) * (t[1].us - t[0].us)) / (t[1].bytes - t[0].bytes))));
+}
 
 /* The 2D data cache, filled through the XY window while no transfer runs. The
    Windows driver uses it as two halves of 64 bytes. */
@@ -282,6 +314,9 @@ typedef struct t2r_t {
     uint32_t      mw[2][MW_REGS];
     uint32_t      mwc_fcnt;
     uint32_t      yuv_li;
+    uint32_t      yuv_adr;  /* bytes on their way to a converting window */
+    uint32_t      yuv_data;
+    uint32_t      yuv_mask;
     uint32_t      mws_ctrl;
     uint32_t      gintp;
     uint32_t      gintm;
@@ -875,9 +910,20 @@ done:
         int    rop  = (d.cmd >> 8) & 0xf;
         int    rsrc = !(d.cmd & (CMD_SOLID | CMD_STPLE)) && (((rop >> 2) ^ rop) & 3);
         int    rdst = !!(((rop >> 1) ^ rop) & 5);
-        double byte = rsrc ? (rdst ? T2R_TIME_COPYDST : T2R_TIME_COPY) : (rdst ? T2R_TIME_DST : T2R_TIME_FILL);
+        int    kind;
 
-        t2r->work += T2R_TIME_CMD + ((double) w * h * d.bytes * byte) + (rsrc ? (h * T2R_TIME_LINE) : 0.0);
+        /* A colour key reads the destination, too. */
+        if (d.buf & 0x04)
+            rdst = 1;
+        if (d.cmd & CMD_STPLE)
+            kind = T2R_2D_STIPPLE;
+        else if (rsrc)
+            kind = rdst ? T2R_2D_COPYDST : T2R_2D_COPY;
+        else if (rdst)
+            kind = T2R_2D_DST;
+        else
+            kind = (d.buf & 0x00800000) ? T2R_2D_BLOCK : T2R_2D_FILL;
+        t2r->work += t2r_2d_time(kind, w * d.bytes, h);
     }
     t2r->last_x = dx;
     t2r->last_y = dy;
@@ -961,6 +1007,7 @@ t2r_line(t2r_t *t2r, int opc)
         t2r_lpat_reset(t2r);
 
     count = major + ((d.cmd & CMD_NLST) ? 0 : 1);
+    t2r->work += T2R_TIME_LINE + (count * T2R_TIME_LINE_P) + (dy * ((d.bytes == 4) ? T2R_TIME_LINE_Y4 : T2R_TIME_LINE_Y));
     for (int i = 0; i < count; i++) {
         uint32_t src  = d.fore;
         int      draw = 1;
@@ -2963,9 +3010,10 @@ t2r_trian(t2r_t *t2r)
 
     {
         int    tm  = !!(t->tex & TEX_TM);
-        double pix = T2R_TIME_PIXEL + (tm ? T2R_TIME_TEXTURE : 0.0) + ((tm && (t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0);
+        double row = tm ? T2R_TIME_ROW_T : (T2R_TIME_ROW + ((t->c3d & C3D_ZE) ? T2R_TIME_ROW_Z : 0.0));
+        double pix = tm ? (T2R_TIME_PIXEL_T + (((t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0)) : T2R_TIME_PIXEL;
 
-        t2r->work += T2R_TIME_TRI + (rows * T2R_TIME_ROW * (tm ? 2.0 : 1.0)) + (pixels * pix);
+        t2r->work += T2R_TIME_TRI + (rows * row) + (pixels * pix);
     }
     if (t2r->log3d) {
         t2r_log_state(t2r, t, p, pixels);
@@ -3180,6 +3228,8 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
 {
     uint32_t end = ctrl & 0x01fffff0;
     int      fmt = (ctrl >> 29) & 1;
+    double   list = 0.0; /* us: when the list processor is done with an entry */
+    double   eng  = 0.0; /* and when the engine is done with the last command */
 
     /* Lists cannot nest, and a list cannot be longer than the memory. */
     if (t2r->dl_running)
@@ -3189,6 +3239,7 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
 
     for (int n = 0; (t2r->dl_cur != end) && (n < (VRAM_SIZE >> 4)); n++) {
         uint32_t iw[4];
+        int      regs = 4;
 
         for (int i = 0; i < 4; i++)
             iw[i] = t2r_vram_r32(t2r, t2r->dl_cur + (i << 2));
@@ -3210,10 +3261,22 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
 
             if (!count)
                 count = 3;
+            regs = count;
             for (int i = 0; i < count; i++)
                 t2r_de_write(t2r, ((iw[0] >> (i << 3)) & 0xfc) | ((iw[0] & (0x10000000 << i)) ? 0x100 : 0), iw[i + 1], 0xffffffff);
         }
+
+        /* The next command is read while the engine draws, but waits for it.
+           A small triangle takes less time than its 25 registers. */
+        list += T2R_TIME_LIST + (regs * T2R_TIME_LIST_R);
+        if (t2r->work > 0.0) {
+            list = MAX(list, eng);
+            eng  = list + t2r->work;
+
+            t2r->work = 0.0;
+        }
     }
+    t2r->work = MAX(list, eng);
     t2r->dl_running = 0;
 
     /* The address register is left at the end of the list. */
@@ -3487,8 +3550,167 @@ t2r_mw_write(t2r_t *t2r, int win, int reg, uint32_t val, uint32_t mask)
     t2r->mw[win][reg] = (t2r->mw[win][reg] & ~mask) | (val & mask);
     if ((reg == MW_AD) || (reg == MW_SZ))
         t2r_recalcmapping(t2r);
+    if (reg == MW_CTRL)
+        t2r->yuv_mask = 0;
     if ((reg == MW_CTRL) && (t2r->mw[win][MW_CTRL] & 0x00100000))
         t2r_log("T2R: window %i colour space conversion %08X\n", win, t2r->mw[win][MW_CTRL]);
+}
+
+/* The colour conversion tables of the memory windows, as read from a card. Red
+   and blue are in halves of a step, the two parts of green in quarters. */
+static const int16_t t2r_yuv_rv[256] = {
+     -351,  -348,  -345,  -343,  -340,  -337,  -335,  -332,  -329,  -326,  -324,  -321,  -318,  -315,  -313,  -310,
+     -307,  -304,  -302,  -299,  -296,  -293,  -291,  -288,  -285,  -282,  -280,  -277,  -274,  -271,  -269,  -266,
+     -263,  -260,  -258,  -255,  -252,  -250,  -247,  -244,  -241,  -239,  -236,  -233,  -230,  -228,  -225,  -222,
+     -219,  -217,  -214,  -211,  -208,  -206,  -203,  -200,  -197,  -195,  -192,  -189,  -186,  -184,  -181,  -178,
+     -175,  -173,  -170,  -167,  -165,  -162,  -159,  -156,  -154,  -151,  -148,  -145,  -143,  -140,  -137,  -134,
+     -132,  -129,  -126,  -123,  -121,  -118,  -115,  -112,  -110,  -107,  -104,  -101,   -99,   -96,   -93,   -90,
+      -88,   -85,   -82,   -80,   -77,   -74,   -71,   -69,   -66,   -63,   -60,   -58,   -55,   -52,   -49,   -47,
+      -44,   -41,   -38,   -36,   -33,   -30,   -27,   -25,   -22,   -19,   -16,   -14,   -11,    -8,    -5,    -3,
+        0,     3,     5,     8,    11,    14,    16,    19,    22,    25,    27,    30,    33,    36,    38,    41,
+       44,    47,    49,    52,    55,    58,    60,    63,    66,    69,    71,    74,    77,    80,    82,    85,
+       88,    90,    93,    96,    99,   101,   104,   107,   110,   112,   115,   118,   121,   123,   126,   129,
+      132,   134,   137,   140,   143,   145,   148,   151,   154,   156,   159,   162,   165,   167,   170,   173,
+      175,   178,   181,   184,   186,   189,   192,   195,   197,   200,   203,   206,   208,   211,   214,   217,
+      219,   222,   225,   228,   230,   233,   236,   239,   241,   244,   247,   250,   252,   255,   258,   260,
+      263,   266,   269,   271,   274,   277,   280,   282,   285,   288,   291,   293,   296,   299,   302,   304,
+      307,   310,   313,   315,   318,   321,   324,   326,   329,   332,   335,   337,   340,   343,   345,   348
+};
+
+static const int16_t t2r_yuv_gv[256] = {
+     -357,  -355,  -352,  -349,  -346,  -343,  -341,  -338,  -335,  -332,  -329,  -327,  -324,  -321,  -318,  -315,
+     -313,  -310,  -307,  -304,  -302,  -299,  -296,  -293,  -290,  -288,  -285,  -282,  -279,  -276,  -274,  -271,
+     -268,  -265,  -262,  -260,  -257,  -254,  -251,  -248,  -246,  -243,  -240,  -237,  -235,  -232,  -229,  -226,
+     -223,  -221,  -218,  -215,  -212,  -209,  -207,  -204,  -201,  -198,  -195,  -193,  -190,  -187,  -184,  -181,
+     -179,  -176,  -173,  -170,  -168,  -165,  -162,  -159,  -156,  -154,  -151,  -148,  -145,  -142,  -140,  -137,
+     -134,  -131,  -128,  -126,  -123,  -120,  -117,  -114,  -112,  -109,  -106,  -103,  -101,   -98,   -95,   -92,
+      -89,   -87,   -84,   -81,   -78,   -75,   -73,   -70,   -67,   -64,   -61,   -59,   -56,   -53,   -50,   -47,
+      -45,   -42,   -39,   -36,   -34,   -31,   -28,   -25,   -22,   -20,   -17,   -14,   -11,    -8,    -6,    -3,
+        0,     3,     6,     8,    11,    14,    17,    20,    22,    25,    28,    31,    34,    36,    39,    42,
+       45,    47,    50,    53,    56,    59,    61,    64,    67,    70,    73,    75,    78,    81,    84,    87,
+       89,    92,    95,    98,   101,   103,   106,   109,   112,   114,   117,   120,   123,   126,   128,   131,
+      134,   137,   140,   142,   145,   148,   151,   154,   156,   159,   162,   165,   168,   170,   173,   176,
+      179,   181,   184,   187,   190,   193,   195,   198,   201,   204,   207,   209,   212,   215,   218,   221,
+      223,   226,   229,   232,   235,   237,   240,   243,   246,   248,   251,   254,   257,   260,   262,   265,
+      268,   271,   274,   276,   279,   282,   285,   288,   290,   293,   296,   299,   302,   304,   307,   310,
+      313,   315,   318,   321,   324,   327,   329,   332,   335,   338,   341,   343,   346,   349,   352,   355
+};
+
+static const int16_t t2r_yuv_bu[256] = {
+     -444,  -440,  -437,  -433,  -430,  -426,  -423,  -419,  -416,  -412,  -409,  -406,  -402,  -399,  -395,  -392,
+     -388,  -385,  -381,  -378,  -374,  -371,  -367,  -364,  -360,  -357,  -354,  -350,  -347,  -343,  -340,  -336,
+     -333,  -329,  -326,  -322,  -319,  -315,  -312,  -308,  -305,  -302,  -298,  -295,  -291,  -288,  -284,  -281,
+     -277,  -274,  -270,  -267,  -263,  -260,  -256,  -253,  -250,  -246,  -243,  -239,  -236,  -232,  -229,  -225,
+     -222,  -218,  -215,  -211,  -208,  -204,  -201,  -198,  -194,  -191,  -187,  -184,  -180,  -177,  -173,  -170,
+     -166,  -163,  -159,  -156,  -153,  -149,  -146,  -142,  -139,  -135,  -132,  -128,  -125,  -121,  -118,  -114,
+     -111,  -107,  -104,  -101,   -97,   -94,   -90,   -87,   -83,   -80,   -76,   -73,   -69,   -66,   -62,   -59,
+      -55,   -52,   -49,   -45,   -42,   -38,   -35,   -31,   -28,   -24,   -21,   -17,   -14,   -10,    -7,    -3,
+        0,     3,     7,    10,    14,    17,    21,    24,    28,    31,    35,    38,    42,    45,    49,    52,
+       55,    59,    62,    66,    69,    73,    76,    80,    83,    87,    90,    94,    97,   101,   104,   107,
+      111,   114,   118,   121,   125,   128,   132,   135,   139,   142,   146,   149,   153,   156,   159,   163,
+      166,   170,   173,   177,   180,   184,   187,   191,   194,   198,   201,   204,   208,   211,   215,   218,
+      222,   225,   229,   232,   236,   239,   243,   246,   250,   253,   256,   260,   263,   267,   270,   274,
+      277,   281,   284,   288,   291,   295,   298,   302,   305,   308,   312,   315,   319,   322,   326,   329,
+      333,   336,   340,   343,   347,   350,   354,   357,   360,   364,   367,   371,   374,   378,   381,   385,
+      388,   392,   395,   399,   402,   406,   409,   412,   416,   419,   423,   426,   430,   433,   437,   440
+};
+
+static const int16_t t2r_yuv_gu[256] = {
+     -173,  -171,  -170,  -169,  -167,  -166,  -164,  -163,  -162,  -160,  -159,  -158,  -156,  -155,  -154,  -152,
+     -151,  -150,  -148,  -147,  -146,  -144,  -143,  -142,  -140,  -139,  -137,  -136,  -135,  -133,  -132,  -131,
+     -129,  -128,  -127,  -125,  -124,  -123,  -121,  -120,  -119,  -117,  -116,  -115,  -113,  -112,  -111,  -109,
+     -108,  -106,  -105,  -104,  -102,  -101,  -100,   -98,   -97,   -96,   -94,   -93,   -92,   -90,   -89,   -88,
+      -86,   -85,   -84,   -82,   -81,   -80,   -78,   -77,   -75,   -74,   -73,   -71,   -70,   -69,   -67,   -66,
+      -65,   -63,   -62,   -61,   -59,   -58,   -57,   -55,   -54,   -53,   -51,   -50,   -49,   -47,   -46,   -44,
+      -43,   -42,   -40,   -39,   -38,   -36,   -35,   -34,   -32,   -31,   -30,   -28,   -27,   -26,   -24,   -23,
+      -22,   -20,   -19,   -18,   -16,   -15,   -13,   -12,   -11,    -9,    -8,    -7,    -5,    -4,    -3,    -1,
+        0,     1,     3,     4,     5,     7,     8,     9,    11,    12,    13,    15,    16,    18,    19,    20,
+       22,    23,    24,    26,    27,    28,    30,    31,    32,    34,    35,    36,    38,    39,    40,    42,
+       43,    44,    46,    47,    49,    50,    51,    53,    54,    55,    57,    58,    59,    61,    62,    63,
+       65,    66,    67,    69,    70,    71,    73,    74,    75,    77,    78,    80,    81,    82,    84,    85,
+       86,    88,    89,    90,    92,    93,    94,    96,    97,    98,   100,   101,   102,   104,   105,   106,
+      108,   109,   111,   112,   113,   115,   116,   117,   119,   120,   121,   123,   124,   125,   127,   128,
+      129,   131,   132,   133,   135,   136,   137,   139,   140,   142,   143,   144,   146,   147,   148,   150,
+      151,   152,   154,   155,   156,   158,   159,   160,   162,   163,   164,   166,   167,   169,   170,   171
+};
+
+static uint32_t
+t2r_yuv_table(uint32_t li)
+{
+    int i = li & 0xff;
+
+    if (li & 0x200)
+        return ((t2r_yuv_gu[i] & 0x3ff) << 16) | (t2r_yuv_bu[i] & 0x3ff);
+    return ((t2r_yuv_gv[i] & 0x3ff) << 16) | (t2r_yuv_rv[i] & 0x3ff);
+}
+
+static uint32_t
+t2r_mw_size(uint32_t sz);
+
+static __inline int
+t2r_byte(int v)
+{
+    return (v < 0) ? 0 : ((v > 255) ? 255 : v);
+}
+
+static uint32_t
+t2r_yuv_pixel(int y, int u, int v, int depth)
+{
+    int r = t2r_byte(((y * 2) + 1 + t2r_yuv_rv[v]) >> 1);
+    int g = t2r_byte(y - ((t2r_yuv_gv[v] + t2r_yuv_gu[u]) >> 2));
+    int b = t2r_byte(((y * 2) + 1 + t2r_yuv_bu[u]) >> 1);
+
+    switch (depth) {
+        case 0: /* 555 */
+            return ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        case 1: /* 565 */
+            return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+        default:
+            return (r << 16) | (g << 8) | b;
+    }
+}
+
+/* A window that converts: the CPU writes YUV, the memory gets RGB. This is how
+   the DirectDraw driver shows video. Every case was compared with a card. 4:2:2
+   has two pixels in a dword, 4:4:4 one, so the addresses stretch or shrink. */
+static void
+t2r_yuv_write(t2r_t *t2r, int win, uint32_t addr, uint32_t val)
+{
+    uint32_t ctrl  = t2r->mw[win][MW_CTRL];
+    uint32_t size  = t2r_mw_size(t2r->mw[win][MW_SZ]) - 1;
+    uint32_t org   = t2r->mw[win][MW_ORG] & 0x01fff000 & ~size;
+    int      depth = (((ctrl >> 26) & 3) == 1) ? ((ctrl >> 19) & 1) : 2;
+    int      bytes = (depth == 2) ? 4 : 2;
+    int      count = (ctrl & 0x00800000) ? 1 : 2;
+    uint8_t  flip  = (t2r->mwc_fcnt & 0x00010000) ? 0x80 : 0; /* U and V with a sign */
+    uint8_t  u;
+    uint8_t  v;
+
+    val  = t2r_hdf(val, (ctrl >> 16) & 7);
+    u    = (val & 0xff) ^ flip;
+    v    = ((val >> 16) & 0xff) ^ flip;
+    addr = (org + ((((addr & size) >> 2) * count) * bytes)) & (VRAM_SIZE - 1);
+    t2r_sync_page(t2r, addr, 1);
+    for (int i = 0; i < count; i++)
+        t2r_vram_wpix(t2r, addr + (i * bytes), t2r_yuv_pixel((val >> (8 + (i * 16))) & 0xff, u, v, depth), bytes);
+}
+
+/* Needs a whole dword. A card converts smaller writes at once, together with
+   whatever the other bytes of the bus hold; collecting them is kinder. */
+static void
+t2r_yuv_collect(t2r_t *t2r, int win, uint32_t addr, uint32_t data, uint32_t mask)
+{
+    addr &= ~3;
+    if (addr != t2r->yuv_adr) {
+        t2r->yuv_adr  = addr;
+        t2r->yuv_mask = 0;
+    }
+    t2r->yuv_data = (t2r->yuv_data & ~mask) | (data & mask);
+    t2r->yuv_mask |= mask;
+    if (t2r->yuv_mask == 0xffffffff) {
+        t2r->yuv_mask = 0;
+        t2r_yuv_write(t2r, win, addr, t2r->yuv_data);
+    }
 }
 
 static uint32_t
@@ -3505,7 +3727,7 @@ t2r_window_read(t2r_t *t2r, uint32_t addr)
         case 0x58:
             return t2r->yuv_li;
         case 0x5c:
-            return 0x029b02a1;
+            return t2r_yuv_table(t2r->yuv_li);
         case 0x60:
             return t2r->mws_ctrl;
         default:
@@ -3842,6 +4064,12 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
 
                 if ((t2r->mw[win][MW_CTRL] >> 24) & 3)
                     break;
+                /* At 8 bpp nothing is converted (measured). */
+                if ((t2r->mw[win][MW_CTRL] & 0x00100000) && (t2r->mw[win][MW_CTRL] & 0x0c000000)) {
+                    t2r_yuv_collect(t2r, win, addr, data, mask);
+                    cycles -= video_timing_get(&t2r->svga.timing)->write_l;
+                    break;
+                }
                 addr = t2r_mw_offset(t2r, win, addr);
                 t2r_sync_page(t2r, addr, 1);
                 if (hdf || (pl != 0xffffffff)) {
