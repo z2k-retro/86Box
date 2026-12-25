@@ -211,7 +211,7 @@
 #define OPC_INV_TEX      0x0a
 #define OPC_LD_TPAL      0x0b
 
-/* Times in us, measured with probe 8 on a real card: long display lists of one
+/* Times in us, measured with probes 8 and 9 on a real card: long display lists of one
    command, so that nothing but the chip is in them. A triangle takes TRI, and
    for each line ROW and each pixel PIXEL. */
 #define T2R_SPIN_US      5.0
@@ -231,6 +231,26 @@
 #define T2R_TIME_LIST    0.245
 #define T2R_TIME_LIST_R  0.095
 
+/* Copies through a stipple in video memory stop early on the real card if a row
+   has 256 bits or more: 1024 bits into the stipple, or 1920 if a whole number of
+   rows is 1024 bits long. The last 16 bytes that would be drawn are missing.
+   Fits all 63 cases tried. Rows up to 128 bits are right; those in between have
+   not been tried and are left alone. Returns how much of a row is drawn. */
+static int
+t2r_stipple_width(int row, int srow, int w, int x, int bytes)
+{
+    int left = ((1024 % srow) ? 1024 : 1920) - (row * srow);
+    int ppw  = 16 / bytes;
+    int off  = x & (ppw - 1);
+
+    if (left >= srow)
+        return w;
+    if (left <= 0)
+        return 0;
+    left = (((off + left) / ppw) - 1) * ppw - off;
+    return (left < 0) ? 0 : MIN(left, w);
+}
+
 /* 2D areas: a start, and for each row a time that depends on its bytes. The
    rows are what the card needed, with straight lines in between. */
 typedef struct {
@@ -240,15 +260,28 @@ typedef struct {
 
 enum { T2R_2D_FILL = 0, T2R_2D_BLOCK, T2R_2D_DST, T2R_2D_COPY, T2R_2D_COPYDST, T2R_2D_STIPPLE };
 
-static const double t2r_2d_start[] = { 0.31, 0.43, 0.31, 0.34, 0.34, 0.47 };
+static const double t2r_2d_start[] = { 0.31, 0.40, 0.31, 0.34, 0.34, 0.47 };
 
-static const t2r_row_time_t t2r_2d_row[][8] = {
-    { { 0, 0.250 }, { 180, 0.250 }, { 256, 0.340 }, { 512, 0.671 }, { 1024, 1.338 }, { 2560, 3.315 } },
-    { { 0, 0.219 }, { 1070, 0.219 }, { 1280, 0.234 }, { 2560, 0.523 } },
-    { { 0, 0.250 }, { 60, 0.250 }, { 132, 0.539 }, { 256, 0.742 }, { 512, 1.483 }, { 1280, 3.662 }, { 2560, 7.324 } },
-    { { 0, 0.5187 }, { 66, 0.5187 }, { 128, 0.742 }, { 132, 0.943 }, { 256, 1.372 }, { 512, 2.199 }, { 1024, 4.060 }, { 2560, 9.675 } },
-    { { 0, 0.5187 }, { 66, 0.5187 }, { 132, 1.129 }, { 256, 1.718 }, { 512, 2.893 }, { 1280, 7.000 }, { 2560, 13.487 } },
-    { { 0, 0.524 }, { 256, 0.544 }, { 512, 0.881 }, { 1024, 1.555 } }
+static const t2r_row_time_t t2r_2d_row[][35] = {
+    { { 0, 0.2501 }, { 160, 0.2511 }, { 176, 0.259 }, { 256, 0.3344 }, { 260, 0.4923 }, { 336, 0.5002 }, { 384, 0.5329 },
+      { 512, 0.6658 }, { 516, 0.8127 }, { 592, 0.8228 }, { 768, 0.9955 }, { 832, 1.153 }, { 1024, 1.321 }, { 1152, 1.525 },
+      { 1280, 1.649 }, { 4096, 5.283 } },
+    { { 0, 0.2209 }, { 1024, 0.2241 }, { 1152, 0.2299 }, { 2048, 0.3359 }, { 4096, 0.6668 } },
+    { { 0, 0.2503 }, { 64, 0.2532 }, { 68, 0.2821 }, { 80, 0.2821 }, { 84, 0.3124 }, { 96, 0.3124 }, { 128, 0.3765 },
+      { 132, 0.5354 }, { 144, 0.5354 }, { 176, 0.5777 }, { 256, 0.7423 }, { 260, 0.9108 }, { 288, 0.9197 }, { 384, 1.105 },
+      { 388, 1.272 }, { 432, 1.307 }, { 512, 1.47 }, { 516, 1.64 }, { 560, 1.673 }, { 640, 1.836 }, { 704, 2.07 },
+      { 768, 2.203 }, { 832, 2.436 }, { 896, 2.565 }, { 960, 2.801 }, { 1024, 2.931 }, { 4096, 11.69 } },
+    { { 0, 0.5197 }, { 112, 0.5217 }, { 116, 0.7423 }, { 128, 0.7423 }, { 132, 0.9402 }, { 224, 0.9396 }, { 228, 1.158 },
+      { 240, 1.158 }, { 244, 1.37 }, { 336, 1.371 }, { 340, 1.569 }, { 352, 1.569 }, { 356, 1.779 }, { 448, 1.78 },
+      { 452, 1.98 }, { 464, 1.98 }, { 468, 2.194 }, { 560, 2.198 }, { 592, 2.608 }, { 640, 2.611 }, { 704, 3.02 },
+      { 768, 3.022 }, { 832, 3.442 }, { 896, 3.445 }, { 960, 3.851 }, { 1024, 4.057 }, { 1152, 4.685 }, { 1792, 6.76 },
+      { 2048, 8.015 }, { 4096, 15.48 } },
+    { { 0, 0.5195 }, { 80, 0.519 }, { 96, 0.5335 }, { 112, 0.5825 }, { 116, 0.743 }, { 128, 0.743 }, { 132, 1.129 },
+      { 208, 1.13 }, { 224, 1.172 }, { 228, 1.33 }, { 240, 1.33 }, { 244, 1.714 }, { 320, 1.719 }, { 336, 1.76 },
+      { 352, 1.92 }, { 356, 2.296 }, { 432, 2.303 }, { 448, 2.35 }, { 464, 2.509 }, { 468, 2.886 }, { 560, 2.936 },
+      { 576, 3.101 }, { 580, 3.476 }, { 640, 3.479 }, { 704, 4.059 }, { 768, 4.069 }, { 832, 4.651 }, { 896, 4.704 },
+      { 960, 5.248 }, { 1024, 5.447 }, { 1152, 6.414 }, { 1792, 9.412 }, { 2048, 11.13 }, { 4096, 21.72 } },
+    { { 0, 0.524 }, { 256, 0.544 }, { 512, 0.881 }, { 960, 1.546 }, { 1920, 2.862 }, { 2560, 3.54 }, { 4000, 5.52 } }
 };
 
 static double
@@ -823,6 +856,9 @@ t2r_bitblt(t2r_t *t2r)
     int        ys;
     int        adj;
     uint32_t   srow;
+    int        full  = w; /* a stipple may end early: h full rows, and part of one */
+    int        last  = 0;
+    int        limit = 0;
 
     t2r_draw_setup(t2r, &d);
 
@@ -868,11 +904,22 @@ t2r_bitblt(t2r_t *t2r)
         goto done;
     }
 
+    if (t2r->chipblend && (d.cmd & CMD_STPLE) && !apat && !BUF_SEN(d.buf) && (srow >= 256) && (srow <= 1024))
+        limit = 1;
+
     for (int j = 0; j < h; j++) {
         int      y     = dy + (j * ys);
         uint32_t daddr = t2r_dest(&d, dx, y) - adj;
         uint32_t saddr = d.sorg + ((sy + d.sy_org + (j * ys)) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes) - adj;
 
+        if (limit) {
+            int part = t2r_stipple_width(j, srow, w, dx, d.bytes);
+
+            if (part < w) {
+                h    = j;
+                last = w = part;
+            }
+        }
         for (int i = 0; i < w; i++) {
             int      x = dx + (i * xs);
             uint32_t src;
@@ -923,7 +970,9 @@ done:
             kind = T2R_2D_DST;
         else
             kind = (d.buf & 0x00800000) ? T2R_2D_BLOCK : T2R_2D_FILL;
-        t2r->work += t2r_2d_time(kind, w * d.bytes, h);
+        t2r->work += t2r_2d_time(kind, full * d.bytes, h);
+        if (last)
+            t2r->work += t2r_2d_time(kind, last * d.bytes, 1) - t2r_2d_start[kind];
     }
     t2r->last_x = dx;
     t2r->last_y = dy;
@@ -3009,7 +3058,9 @@ t2r_trian(t2r_t *t2r)
     }
 
     {
-        int    tm  = !!(t->tex & TEX_TM);
+        /* Hidden pixels cost as much as others. Only where the depth test is
+           set to "never" does the chip not read the texture. */
+        int    tm  = (t->tex & TEX_TM) && (!(t->c3d & C3D_ZE) || (t->c3d & 0xe0));
         double row = tm ? T2R_TIME_ROW_T : (T2R_TIME_ROW + ((t->c3d & C3D_ZE) ? T2R_TIME_ROW_Z : 0.0));
         double pix = tm ? (T2R_TIME_PIXEL_T + (((t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0)) : T2R_TIME_PIXEL;
 
