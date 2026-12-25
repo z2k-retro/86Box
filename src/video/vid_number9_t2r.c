@@ -197,8 +197,12 @@
 /* Measured by benchmarks on a real board (Final Reality, 3DMark 99): 24.6 to
    25.1 Mpixel/s of textured pixels, 184000 triangles of 25 pixels a second.
    Fills run at 774 MB/s. */
-#define T2R_TIME_PIXEL   0.040
-#define T2R_TIME_TRI     5.4
+/* Triangles, fitted to timings of probe 5 on a card. */
+#define T2R_TIME_TRI     1.5
+#define T2R_TIME_ROW     0.25  /* per line of pixels, twice that with a texture */
+#define T2R_TIME_PIXEL   0.032
+#define T2R_TIME_TEXTURE 0.0065
+#define T2R_TIME_BLEND32 0.006
 #define T2R_TIME_FILL    (1.0 / 774.0)
 #define T2R_TIME_CMD     0.3
 /* 2D, measured with probe 4 on a card: us per byte and per line. */
@@ -273,6 +277,9 @@ typedef struct t2r_t {
     int16_t       last_y;
     int           lpat_pos;
     int           lpat_scale;
+    uint32_t      lpat_cur; /* pattern, length and scale in use: taken over by PRST */
+    int           lpat_len;
+    int           lpat_max;
     uint16_t      pal[16]; /* texture palette */
     uint8_t       cache[CACHE_SIZE]; /* 2D data cache */
 
@@ -563,10 +570,10 @@ t2r_blend_factor(int f, int is_dst, uint32_t s, uint32_t d, uint32_t as, uint32_
 }
 
 /* The OpenGL style blending unit behind every drawing command. */
-/* Blending as a real board does it, fitted to 155 captures from one (all pairs
-   of factors at 565 and 1555). Factors have five bits, and 31 counts as one.
-   At 16 bpp the chip forgets to scale: a colour used as a factor is the bare 5
-   or 6 bit field, so white is 31 or 63 out of 255 and multiplying two pictures
+/* Blending exactly as a real board does it: fits every sample of 156 captures
+   with 32 by 32 levels. Factors have five bits, and 31 counts as one. At
+   16 bpp the chip forgets to scale: a colour used as a factor is the bare 5 or
+   6 bit field, so white is 31 or 63 out of 255 and multiplying two pictures
    gives almost black. Alpha is bit 15 of the pixel there, even at 565, where
    that is the top bit of red. This is why real boards show no walls in 3DMark
    99's first person test and no sky in its race. */
@@ -598,39 +605,32 @@ t2r_chip_factor(uint32_t f, uint32_t other, uint32_t as, uint32_t ad)
 static uint32_t
 t2r_blend_chip(const t2r_t *t2r, uint32_t src, uint32_t dst, int fmt)
 {
-    static const uint8_t lost[4][3] = { { 6, 5, 5 }, { 3, 3, 3 }, { 0, 0, 0 }, { 3, 2, 3 } }; /* B, G, R */
+    static const uint8_t lost[4][4] = { { 6, 5, 5, 0 }, { 3, 3, 3, 0 }, { 0, 0, 0, 0 }, { 3, 2, 3, 0 } }; /* B, G, R */
     uint32_t             acn        = t2r->de[DE_ACNTRL];
     uint32_t             as         = src >> 24;
     uint32_t             ad         = dst >> 24;
-    uint32_t             out;
+    uint32_t             out        = src & 0xff000000;
 
     if (fmt == 3) {
         as = (src & 0x00800000) ? 0xff : 0;
         ad = (dst & 0x00800000) ? 0xff : 0;
     } else if (fmt == 1)
         as = (as & 0x80) ? 0xff : 0;
-    out = as << 24;
-    if (fmt == 2) {
-        /* Alpha is blended like a colour. */
-        uint32_t v = ((as * t2r_chip_factor(acn, ad, as, ad)) >> 5) + ((ad * t2r_chip_factor(acn >> 4, as, as, ad)) >> 5);
-
-        out = ((v > 255) ? 255 : v) << 24;
-    }
     if (acn & 0x100)
         as = t2r->de[DE_ALPHA] & 0xff;
     if (acn & 0x200)
         ad = (t2r->de[DE_ALPHA] >> 8) & 0xff;
 
-    for (int i = 0; i < 3; i++) {
+    /* At 32 bpp alpha is blended like the colours. */
+    if (fmt == 2)
+        out = 0;
+    for (int i = 0; i < ((fmt == 2) ? 4 : 3); i++) {
         int      n = lost[fmt][i];
-        uint32_t s = (src >> (i << 3)) & 0xff;
+        uint32_t s = ((src >> (i << 3)) & 0xff) >> n;
         uint32_t d = ((dst >> (i << 3)) & 0xff) >> n;
-        uint32_t v = (s * t2r_chip_factor(acn, d, as, ad)) >> 5;
+        uint32_t v = (((s * t2r_chip_factor(acn, d, as, ad)) >> 4) + ((d * t2r_chip_factor(acn >> 4, s, as, ad)) >> 4)) >> 1;
 
-        if (n)
-            v &= ~1U;
-        v += ((d << n) * t2r_chip_factor(acn >> 4, s >> n, as, ad)) >> 5;
-        out |= ((v > 255) ? 255 : v) << (i << 3);
+        out |= MIN(v, 0xffU >> n) << (n + (i << 3));
     }
     return out;
 }
@@ -859,18 +859,32 @@ done:
 }
 
 /* Next line pattern bit. */
+/* Only PRST takes over the pattern and its settings; without it a line goes on
+   with the ones before, wherever they stopped (measured). */
+static void
+t2r_lpat_reset(t2r_t *t2r)
+{
+    uint32_t pctrl = t2r->de[DE_PCTRL];
+
+    t2r->lpat_cur   = t2r->de[DE_LPAT];
+    t2r->lpat_len   = pctrl & 0x1f;
+    t2r->lpat_max   = (pctrl >> 5) & 7;
+    t2r->lpat_pos   = (pctrl >> 8) & 0x1f;
+    t2r->lpat_scale = (pctrl >> 13) & 7;
+}
+
 static int
 t2r_lpat_step(t2r_t *t2r)
 {
-    uint32_t pctrl = t2r->de[DE_PCTRL];
-    int      len   = (pctrl & 0x1f) ? (pctrl & 0x1f) : 32;
-    int      ret   = (t2r->de[DE_LPAT] >> (t2r->lpat_pos & 0x1f)) & 1;
+    int ret = (t2r->lpat_cur >> t2r->lpat_pos) & 1;
 
-    if (++t2r->lpat_scale > ((pctrl >> 5) & 7)) {
+    if (t2r->lpat_scale == t2r->lpat_max) {
         t2r->lpat_scale = 0;
-        if (++t2r->lpat_pos >= len)
+        t2r->lpat_pos   = (t2r->lpat_pos + 1) & 0x1f;
+        if (t2r->lpat_pos == t2r->lpat_len)
             t2r->lpat_pos = 0;
-    }
+    } else
+        t2r->lpat_scale = (t2r->lpat_scale + 1) & 7;
     return ret;
 }
 
@@ -918,10 +932,8 @@ t2r_line(t2r_t *t2r, int opc)
         inc_minor = (ymajor ? dx : dy) << 1;
     }
 
-    if (d.cmd & CMD_PRST) {
-        t2r->lpat_pos   = (t2r->de[DE_PCTRL] >> 8) & 0x1f;
-        t2r->lpat_scale = (t2r->de[DE_PCTRL] >> 13) & 7;
-    }
+    if (d.cmd & CMD_PRST)
+        t2r_lpat_reset(t2r);
 
     count = major + ((d.cmd & CMD_NLST) ? 0 : 1);
     for (int i = 0; i < count; i++) {
@@ -1209,44 +1221,43 @@ t2r_clamp8(double v)
 static __inline uint32_t
 t2r_mul8(uint32_t a, uint32_t b)
 {
-    uint32_t p = a * b;
-
-    return (p >> 8) + ((p >> 7) & 1);
+    return (a * b) >> 8;
 }
 
 static __inline uint32_t
 t2r_lerp8(uint32_t a, uint32_t b, uint32_t f)
 {
-    /* Fitted to captures of fog. */
-    return ((a * f) + (b * (256 - f)) + 128) >> 8;
+    /* Exactly as captures of fog. */
+    return (a >= b) ? (b + (((a - b) * f) >> 8)) : (b - (((b - a) * f) >> 8));
 }
 
 static uint32_t
-t2r_texel_decode(int fmt, uint32_t t)
+t2r_texel_decode(int fmt, uint32_t t, int chip)
 {
-#define X2(v) (((v) & 3) * 0x55)
-#define X3(v) ((((v) & 7) << 5) | (((v) & 7) << 2) | (((v) & 7) >> 1))
+#define X2(v) (((v) & 3) << 6)
+#define X3(v) (((v) & 7) << 5)
 #define X4(v) (((v) & 15) << 4)
-/* Measured on a card: colours of 4, 5 and 6 bits are only shifted up. The
-   alpha of 4444 has not been measured. */
+/* Measured on a card: short components are only shifted up. So alpha never
+   gets to 255, and the single bit of 1555 is one half; without the option for
+   authentic blending these two are taken as programs mean them. */
 #define X5(v) (((v) & 31) << 3)
 #define X6(v) (((v) & 63) << 2)
 #define ARGB(a, r, g, b) (((uint32_t) (a) << 24) | ((r) << 16) | ((g) << 8) | (b))
     switch (fmt) {
         case 0x0c:
-            return ARGB((t & 0x80) ? 255 : 0, X2(t >> 5), X3(t >> 2), X2(t));
+            return ARGB((t & 0x80) ? (chip ? 128 : 255) : 0, X2(t >> 5), X3(t >> 2), X2(t));
         case 0x0d:
-            return ARGB(255, X3(t >> 5), X3(t >> 2), X2(t));
+            return ARGB(0, X3(t >> 5), X3(t >> 2), X2(t));
         case 0x02:
         case 0x06:
         case 0x0a:
         case 0x10:
-            return ARGB(((t >> 12) & 15) * 0x11, X4(t >> 8), X4(t >> 4), X4(t));
+            return ARGB(chip ? X4(t >> 12) : (((t >> 12) & 15) * 0x11), X4(t >> 8), X4(t >> 4), X4(t));
         case 0x00:
         case 0x04:
         case 0x08:
         case 0x11:
-            return ARGB((t & 0x8000) ? 255 : 0, X5(t >> 10), X5(t >> 5), X5(t));
+            return ARGB((t & 0x8000) ? (chip ? 128 : 255) : 0, X5(t >> 10), X5(t >> 5), X5(t));
         case 0x01:
         case 0x05:
         case 0x09:
@@ -1272,16 +1283,14 @@ t2r_texel(const t2r_t *t2r, const t2r_tri_t *t, int lod, int u, int v)
     u &= (1 << wl) - 1;
     v &= (1 << hl) - 1;
 
-    ptch = t->tptch >> lod;
-    if (ptch < 16)
-        ptch = 16;
+    ptch = t->tptch; /* the same for every map (measured) */
     if (t->bpt >= 8)
         raw = t2r_vram_rpix(t2r, t->lod[lod] + (v * ptch) + (u * (t->bpt >> 3)), t->bpt >> 3);
     else {
         raw = t2r_vram_r8(t2r, t->lod[lod] + (v * ptch) + ((u * t->bpt) >> 3));
         raw = t2r->pal[(raw >> ((u * t->bpt) & 7)) & ((1 << t->bpt) - 1)];
     }
-    return t2r_texel_decode(t->fmt, raw);
+    return t2r_texel_decode(t->fmt, raw, t2r->chipblend || (t->d.fmt == 2));
 }
 
 static uint32_t
@@ -1332,7 +1341,7 @@ t2r_sixteenth(double u)
 }
 
 static int
-t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri_frac)
+t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw)
 {
     double u   = v[VU];
     double w   = v[VV];
@@ -1351,13 +1360,12 @@ t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri
            the largest map. */
         double step = 0.0;
 
-        if ((v[VLEFT] >= 0.5) || (t->tex & TEX_TMM)) {
-            double dir = (v[VLEFT] >= 0.5) ? 1.0 : -1.0;
-            double un  = v[VU] + (dir * t->dx[VU]);
-            double wn  = v[VV] + (dir * t->dx[VV]);
+        if (v[VLEFT] >= 0.5) {
+            double un = v[VU] + t->dx[VU];
+            double wn = v[VV] + t->dx[VV];
 
             if (t->tex & TEX_PM) {
-                double wq = v[VW] + (dir * t->dx[VW]);
+                double wq = v[VW] + t->dx[VW];
 
                 q = (wq != 0.0) ? (1.0 / wq) : 0.0;
                 un *= q;
@@ -1371,15 +1379,9 @@ t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri
             step *= 0.5;
             lod++;
         }
-        /* The second pass of a trilinear triangle fades in the next map, in
-           quarters (one measurement: 1.6 texels gave one half). */
-        if (t->tex & TEX_TMM) {
-            double part = (lod < t->mmn) ? (floor((step - 1.0) * 4.0) * 0.25) : 0.0;
-
-            *tri_frac = (part < 0.0) ? 0.0 : ((part > 0.75) ? 1.0 : part);
-            if (lod < t->mmn)
-                lod++;
-        }
+        /* The second pass of a trilinear triangle adds the next map. */
+        if ((t->tex & TEX_TMM) && (lod < t->mmn))
+            lod++;
     }
 
     *pu = u;
@@ -1387,21 +1389,43 @@ t2r_lod(const t2r_tri_t *t, const double *v, double *pu, double *pw, double *tri
     return lod;
 }
 
-/* Second pass of a trilinear triangle. */
+/* Second pass of a trilinear triangle: always half and half, whatever the
+   distance (measured). */
 static __inline uint32_t
-t2r_fade(uint32_t col, uint32_t dst, double frac)
+t2r_fade(uint32_t col, uint32_t dst)
 {
-    uint32_t f = (uint32_t) (frac * 256.0);
-    uint32_t m = 0;
+    return (col & dst) + (((col ^ dst) & 0xfefefefe) >> 1);
+}
 
-    for (int i = 0; i < 32; i += 8)
-        m |= ((((col >> i) & 0xff) * f + ((dst >> i) & 0xff) * (256 - f)) >> 8) << i;
+/* Decal: the texture's alpha chooses between it and the shaded colour. The
+   rounding is measured, and so is the black where that alpha is zero. */
+static __inline uint32_t
+t2r_decal(uint32_t texel, uint32_t col, int chip)
+{
+    int      ta = texel >> 24;
+    uint32_t m  = 0;
+
+    if (!ta && chip)
+        return 0;
+    for (int i = 0; i < 24; i += 8) {
+        int c = (col >> i) & 0xff;
+        int t = (texel >> i) & 0xff;
+
+        m |= (uint32_t) (c + (((t - c) * ta) >> 8)) << i;
+    }
     return m;
+}
+
+/* Fog changes alpha too unless AMSK is set (measured at 32 bpp). */
+static __inline int
+t2r_fog_alpha(const t2r_t *t2r, const t2r_tri_t *t)
+{
+    return !(t->c3d & C3D_AMSK) && (t2r->chipblend || (t->d.fmt == 2));
 }
 
 /* Colour of one pixel after texturing, lighting and fog. */
 static uint32_t
-t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, double *tri_frac)
+t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base)
 {
     uint32_t col   = base;
     uint32_t alpha = base >> 24;
@@ -1415,7 +1439,7 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
         uint32_t texel;
         double   u;
         double   w;
-        int      lod = t2r_lod(t, v, &u, &w, tri_frac);
+        int      lod = t2r_lod(t, v, &u, &w);
 
         if ((t->c3d & C3D_P8) && (t->fmt == 0x0d)) {
             int iu = (fabs(u) < 1048576.0) ? (int) floor(u + 0.5) : 0;
@@ -1439,14 +1463,9 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
             for (int i = 0; i < 24; i += 8)
                 m |= t2r_mul8((texel >> i) & 0xff, (col >> i) & 0xff) << i;
             col = m;
-        } else if (t->acn & 0x04000000) {
-            uint32_t ta = texel >> 24;
-            uint32_t m  = 0;
-
-            for (int i = 0; i < 24; i += 8)
-                m |= t2r_lerp8((texel >> i) & 0xff, (col >> i) & 0xff, ta) << i;
-            col = m;
-        } else
+        } else if (t->acn & 0x04000000)
+            col = t2r_decal(texel, col, t2r->chipblend || (t->d.fmt == 2));
+        else
             col = texel & 0xffffff;
     } else if ((t->acn & 0x03000000) == 0x03000000)
         alpha = 0;
@@ -1468,7 +1487,7 @@ t2r_shade(const t2r_t *t2r, const t2r_tri_t *t, const double *v, uint32_t base, 
         uint32_t m = 0;
 
         for (int i = 0; i < 32; i += 8) {
-            if ((i == 24) && !(t->c3d & C3D_AMSK))
+            if ((i == 24) && !t2r_fog_alpha(t2r, t))
                 m |= col & 0xff000000;
             else
                 m |= t2r_lerp8((col >> i) & 0xff, (t->fog >> i) & 0xff, f) << i;
@@ -1537,7 +1556,6 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
     uint32_t z     = 0;
     uint32_t col;
     uint32_t pix;
-    double   frac = 0.0;
 
     /* Clip first: it is the cheapest test. */
     if (t->d.clip >= 2) {
@@ -1566,35 +1584,37 @@ t2r_pixel_3d(t2r_t *t2r, const t2r_tri_t *t, int x, int y, const double *v, int6
             return 1;
     }
 
-    col = t2r_shade(t2r, t, v, base, &frac);
+    col = t2r_shade(t2r, t, v, base);
     if ((t->acn & 0x00080000) && !t2r_cmp(t->acn >> 16, col >> 24, (t->alpha >> 16) & 0xff))
         return 1;
 
+    if (t->dither && (t->d.fmt != 2))
+        col = t2r_dither(col, t->d.fmt, t->dither, x, y); /* before blending: measured */
+
     if (t->tex & TEX_TMM) {
         /* Second trilinear pass: fade the next level in over the first. */
-        col = t2r_fade(col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt), frac);
+        col = t2r_fade(col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt));
     } else if (t->acn & 0x400)
         col = t2r_blend(t2r, col, t2r_unpack(t2r_vram_rpix(t2r, addr, t->d.bytes), t->d.fmt), t->d.fmt);
 
     if ((t->c3d & C3D_ZE) && !(t->c3d & C3D_ZRO))
         t2r_vram_wpix(t2r, zaddr, z, t->zbytes);
 
-    /* Blended pixels are not dithered (measured). */
-    if (t->dither && (t->d.fmt != 2) && !((t->acn & 0x400) && !(t->tex & TEX_TMM)))
-        col = t2r_dither(col, t->d.fmt, t->dither, x, y);
     pix = ((t->c3d & C3D_P8) && (t->d.bytes == 1)) ? (col & 0xff) : t2r_pack(col, t->d.fmt);
     t2r_store(t2r, &t->d, addr, pix);
     return 1;
 }
 
-static uint32_t t2r_lut[3][65536]; /* 4444, 1555 and 565 to 8888 */
+static uint32_t t2r_lut[2][3][65536]; /* 4444, 1555 and 565 to 8888 */
 
 static void
 t2r_make_luts(void)
 {
     for (int f = 0; f < 3; f++) {
-        for (uint32_t i = 0; i < 65536; i++)
-            t2r_lut[f][i] = t2r_texel_decode(0x10 + f, i);
+        for (uint32_t i = 0; i < 65536; i++) {
+            t2r_lut[0][f][i] = t2r_texel_decode(0x10 + f, i, 0);
+            t2r_lut[1][f][i] = t2r_texel_decode(0x10 + f, i, 1);
+        }
     }
 }
 
@@ -1655,7 +1675,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
     const int      bytes  = t->d.bytes;
     const int      tm     = tex & TEX_TM;
     const int      need_w = (tm && (tex & TEX_PM)) || (ze && pzm);
-    const uint32_t *lut   = (tm && (t->fmt != 0x14)) ? t2r_lut[t->fmt - 0x10] : NULL;
+    const uint32_t *lut   = (tm && (t->fmt != 0x14)) ? t2r_lut[t2r->chipblend || (t->d.fmt == 2)][t->fmt - 0x10] : NULL;
     uint32_t       addr   = t2r_dest(&t->d, xmin, y);
     uint32_t       zaddr  = t->zorg + (y * (int) t->zptch) + (xmin * t->zbytes);
     double         v[NVALS];
@@ -1668,8 +1688,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
         uint32_t z   = 0;
         uint32_t col;
         uint32_t alpha;
-        double   frac = 0.0;
-
+    
         if (ze) {
             double   dz = v[VZ];
             uint32_t old;
@@ -1703,7 +1722,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
                 w *= q;
                 lod = 0;
             } else
-                lod = t2r_lod(t, v, &u, &w, &frac);
+                lod = t2r_lod(t, v, &u, &w);
             if (lod) {
                 u /= (double) (1 << lod);
                 w /= (double) (1 << lod);
@@ -1713,7 +1732,7 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
 
             um   = (t->wlog > lod) ? ((1U << (t->wlog - lod)) - 1) : 0;
             vm   = (t->hlog > lod) ? ((1U << (t->hlog - lod)) - 1) : 0;
-            ptch = MAX(t->tptch >> lod, 16);
+            ptch = t->tptch;
             base = t->lod[lod];
 #define FETCH(uu, vv) (lut ? lut[AS_U16(vram[(base + (((vv) & vm) * ptch) + (((uu) & um) << 1)) & vmask & ~1U])] : AS_U32(vram[(base + (((vv) & vm) * ptch) + (((uu) & um) << 2)) & vmask & ~3U]))
             if (tex & TEX_NM)
@@ -1753,17 +1772,14 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
             if (tex & TEX_RM)
                 col = (t2r_mul8((texel >> 16) & 0xff, (col >> 16) & 0xff) << 16) | (t2r_mul8((texel >> 8) & 0xff, (col >> 8) & 0xff) << 8) |
                       t2r_mul8(texel & 0xff, col & 0xff);
-            else if (acn & 0x04000000) {
-                uint32_t ta = texel >> 24;
-
-                col = (t2r_lerp8((texel >> 16) & 0xff, (col >> 16) & 0xff, ta) << 16) |
-                      (t2r_lerp8((texel >> 8) & 0xff, (col >> 8) & 0xff, ta) << 8) | t2r_lerp8(texel & 0xff, col & 0xff, ta);
-            } else
+            else if (acn & 0x04000000)
+                col = t2r_decal(texel, col, t2r->chipblend || (t->d.fmt == 2));
+            else
                 col = texel;
         } else if ((acn & 0x03000000) == 0x03000000)
             alpha = 0;
 
-        if ((acn & 0x00080000) && !t2r_cmp(acn >> 16, (c3d & C3D_AMSK) && (c3d & C3D_FEN) ? t2r_lerp8(alpha, t->fog >> 24, t2r_clamp8(v[VF])) : alpha, (t->alpha >> 16) & 0xff))
+        if ((acn & 0x00080000) && !t2r_cmp(acn >> 16, (c3d & C3D_FEN) && t2r_fog_alpha(t2r, t) ? t2r_lerp8(alpha, t->fog >> 24, t2r_clamp8(v[VF])) : alpha, (t->alpha >> 16) & 0xff))
             goto next;
 
         if (c3d & C3D_SPE) {
@@ -1778,16 +1794,19 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
 
             col = (t2r_lerp8((col >> 16) & 0xff, (t->fog >> 16) & 0xff, f) << 16) |
                   (t2r_lerp8((col >> 8) & 0xff, (t->fog >> 8) & 0xff, f) << 8) | t2r_lerp8(col & 0xff, t->fog & 0xff, f);
-            if (c3d & C3D_AMSK)
+            if (t2r_fog_alpha(t2r, t))
                 alpha = t2r_lerp8(alpha, t->fog >> 24, f);
         }
         col = (col & 0xffffff) | (alpha << 24);
+
+        if (t->dither && (bytes == 2))
+            col = t2r_dither(col, t->d.fmt, t->dither, x, y);
 
         if ((tex & TEX_TMM) || (acn & 0x400)) {
             uint32_t dst = t2r_unpack((bytes == 2) ? AS_U16(vram[a & ~1U]) : AS_U32(vram[a & ~3U]), t->d.fmt);
 
             if (tex & TEX_TMM)
-                col = t2r_fade(col, dst, frac);
+                col = t2r_fade(col, dst);
             else
                 col = t2r_blend(t2r, col, dst, t->d.fmt);
         }
@@ -1799,8 +1818,6 @@ t2r_span(t2r_t *t2r, const t2r_tri_t *t, int xmin, int xmax, int y, const double
                 AS_U32(vram[za & ~3U]) = z;
         }
         if (bytes == 2) {
-            if (t->dither && !((t->acn & 0x400) && !(t->tex & TEX_TMM)))
-                col = t2r_dither(col, t->d.fmt, t->dither, x, y);
             AS_U16(vram[a & ~1U]) = t2r_pack(col, t->d.fmt);
         } else
             AS_U32(vram[a & ~3U]) = col;
@@ -1904,7 +1921,7 @@ t2r_setup_3d(t2r_t *t2r, t2r_tri_t *t)
     else if (!(t->c3d & C3D_ZLO))
         t->zmax = 0xffffffff;
     else
-        t->zmax = (t->c3d & C3D_PZM) ? 0xffff : 0xffffff;
+        t->zmax = 0xffffff;
     t->dither = (t->c3d >> 16) & 3;
 
     if (t->tex & TEX_TM) {
@@ -2186,6 +2203,7 @@ t2r_trian(t2r_t *t2r)
     int64_t    dzdy  = 0;
     int        fast;
     uint32_t   pixels = 0;
+    uint32_t   rows   = 0;
 
     t2r_setup_3d(t2r, &t);
     for (int i = 0; i < 3; i++) {
@@ -2313,6 +2331,7 @@ t2r_trian(t2r_t *t2r)
             v[VLEFT]    = xend - xmin;
             t.dx[VLEFT] = -1.0;
             pixels += xmax - xmin + 1;
+            rows++;
             if (fast) {
                 t2r_span(t2r, &t, xmin, xmax, y, v);
                 continue;
@@ -2329,7 +2348,12 @@ t2r_trian(t2r_t *t2r)
         }
     }
 
-    t2r->work += T2R_TIME_TRI > (pixels * T2R_TIME_PIXEL) ? T2R_TIME_TRI : (pixels * T2R_TIME_PIXEL);
+    {
+        int    tm  = !!(t.tex & TEX_TM);
+        double pix = T2R_TIME_PIXEL + (tm ? T2R_TIME_TEXTURE : 0.0) + ((tm && (t.d.bytes == 4) && (t.acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0);
+
+        t2r->work += T2R_TIME_TRI + (rows * T2R_TIME_ROW * (tm ? 2.0 : 1.0)) + (pixels * pix);
+    }
     if (t2r->log3d) {
         t2r_log_state(t2r, &t, p, pixels);
         t2r_log_texture(t2r, &t, p, pixels);
@@ -2359,6 +2383,13 @@ t2r_line_3d(t2r_t *t2r)
     t.tex &= ~TEX_TM; /* textured lines are not supported */
     t2r_load_vertex(t2r, &t, &a, 9);
     t2r_load_vertex(t2r, &t, &b, 17);
+    /* Drawn from the top down, which shows in the pattern (measured). */
+    if (b.y < a.y) {
+        t2r_vert_t c = a;
+
+        a = b;
+        b = c;
+    }
     if ((fabs(a.x) > 32767.0) || (fabs(a.y) > 32767.0) || (fabs(b.x) > 32767.0) || (fabs(b.y) > 32767.0))
         return;
 
@@ -2374,10 +2405,8 @@ t2r_line_3d(t2r_t *t2r)
     err   = -major;
     z64   = t2r_cp_z(t2r, 0);
 
-    if (t.d.cmd & CMD_PRST) {
-        t2r->lpat_pos   = (t2r->de[DE_PCTRL] >> 8) & 0x1f;
-        t2r->lpat_scale = (t2r->de[DE_PCTRL] >> 13) & 7;
-    }
+    if (t.d.cmd & CMD_PRST)
+        t2r_lpat_reset(t2r);
 
     for (int i = 0; i <= major; i++) {
         double   f    = major ? ((double) i / major) : 0.0;
@@ -2573,6 +2602,8 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         reg = DE_DL_CNTRL;
 
     switch (reg) {
+        case DE_PCTRL:
+            return (t2r->de[DE_PCTRL] & 0xffff) | (t2r->lpat_len << 16) | (t2r->lpat_max << 21) | (t2r->lpat_pos << 24) | ((uint32_t) t2r->lpat_scale << 29);
         case DE_FLOW:
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
             return (t2r->xfer ? 0x09 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
@@ -2680,10 +2711,6 @@ t2r_de_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
             break;
         case DE_XYW_AD:
             t2r_recalcmapping(t2r);
-            break;
-        case DE_PCTRL:
-            t2r->lpat_pos   = (t2r->de[DE_PCTRL] >> 8) & 0x1f;
-            t2r->lpat_scale = (t2r->de[DE_PCTRL] >> 13) & 7;
             break;
         case DE_XY1:
             if (mask & 0xff000000)
