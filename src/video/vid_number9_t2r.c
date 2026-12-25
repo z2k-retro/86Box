@@ -403,6 +403,8 @@ typedef struct t2r_t {
 
     int           chipblend; /* 16 bpp blending with the chip's faults */
     int           log3d;
+    struct t2r_log2d_t *log2d; /* the last things drawn where Windows has its clock */
+    uint32_t      log2d_n;
     int           nstates;
     struct t2r_state_t *states;
     int                 ntextures;
@@ -2473,6 +2475,101 @@ t2r_write_textures(const t2r_t *t2r)
     fclose(fp);
 }
 
+/* A diary of everything that changes the lower right corner of the desktop,
+   where the clock of Windows is, to find out why it is sometimes drawn wrongly. */
+#define LOG2D_MAX 32768
+#define LOG2D_W   128
+#define LOG2D_H   16
+
+typedef struct t2r_log2d_t {
+    uint64_t when;
+    uint32_t kind; /* 2D opcode, or 100h + bytes for the processor */
+    uint32_t reg[16];
+    uint8_t  cache[CACHE_SIZE];
+    uint8_t  dark[LOG2D_H][LOG2D_W / 8]; /* black pixels afterwards */
+} t2r_log2d_t;
+
+static const uint8_t t2r_log2d_regs[16] = { DE_CMD, DE_BUF_CTRL, DE_SORG, DE_DORG, DE_SPTCH, DE_DPTCH, DE_FORE, DE_BACK,
+                                            DE_MASK, DE_KEY, DE_CLPTL, DE_CLPBR, DE_XY0, DE_XY1, DE_XY2, DE_XY3 };
+
+/* Is any of these pixels in the corner? Addresses are in bytes. */
+static int
+t2r_log2d_hit(const t2r_t *t2r, uint32_t addr, int w, int h, uint32_t pitch)
+{
+    const svga_t *svga  = &t2r->svga;
+    int           bytes = (svga->bpp + 7) >> 3;
+    uint32_t      row   = svga->rowoffset;
+    int           x;
+    int           y;
+
+    if ((bytes < 2) || (bytes > 4) || (row < 1000) || (pitch != row) || (svga->dispend < 100))
+        return 0;
+    addr -= svga->memaddr_latch;
+    if (addr >= VRAM_SIZE)
+        return 0;
+    y = addr / row;
+    x = (addr % row) / bytes;
+    return (x < svga->hdisp) && ((x + w) > (svga->hdisp - LOG2D_W)) && ((y + h) > (svga->dispend - 22)) && (y < svga->dispend);
+}
+
+static void
+t2r_log2d_add(t2r_t *t2r, uint32_t kind, uint32_t addr, uint32_t val)
+{
+    const svga_t *svga  = &t2r->svga;
+    t2r_log2d_t  *e     = &t2r->log2d[t2r->log2d_n++ & (LOG2D_MAX - 1)];
+    int           bytes = (svga->bpp + 7) >> 3;
+
+    e->when = tsc;
+    e->kind = kind;
+    for (int i = 0; i < 16; i++)
+        e->reg[i] = t2r->de[t2r_log2d_regs[i]];
+    if (kind >= 0x100) {
+        e->reg[0] = addr;
+        e->reg[1] = val;
+    }
+    memcpy(e->cache, t2r->cache, CACHE_SIZE);
+    memset(e->dark, 0, sizeof(e->dark));
+    for (int y = 0; y < LOG2D_H; y++) {
+        uint32_t a = svga->memaddr_latch + ((svga->dispend - 20 + y) * svga->rowoffset) + ((svga->hdisp - LOG2D_W) * bytes);
+
+        for (int x = 0; x < LOG2D_W; x++, a += bytes)
+            if (!(t2r_vram_rpix(t2r, a, bytes) & 0x7bdeff))
+                e->dark[y][x >> 3] |= 0x80 >> (x & 7);
+    }
+}
+
+static void
+t2r_log2d_write(t2r_t *t2r)
+{
+    char     fn[2048];
+    FILE    *fp;
+    uint32_t first = (t2r->log2d_n > LOG2D_MAX) ? (t2r->log2d_n - LOG2D_MAX) : 0;
+
+    if (!t2r->log2d || !t2r->log2d_n)
+        return;
+    path_append_filename(fn, usr_path, "revolution3d-corner.txt");
+    fp = plat_fopen(fn, "wt");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "screen %i x %i, %i bpp, row %u; us, kind, CMD BUF SORG DORG SPTCH DPTCH FORE BACK MASK KEY CLPTL CLPBR XY0 XY1 XY2 XY3, cache, black pixels\n",
+            t2r->svga.hdisp, t2r->svga.dispend, t2r->svga.bpp, t2r->svga.rowoffset);
+    for (uint32_t n = first; n < t2r->log2d_n; n++) {
+        const t2r_log2d_t *e = &t2r->log2d[n & (LOG2D_MAX - 1)];
+
+        fprintf(fp, "%.1f %X", (double) e->when * 4294967296.0 / (double) TIMER_USEC, e->kind);
+        for (int i = 0; i < 16; i++)
+            fprintf(fp, " %X", e->reg[i]);
+        fputc(' ', fp);
+        for (int i = 0; i < CACHE_SIZE; i++)
+            fprintf(fp, "%02X", e->cache[i]);
+        fputc(' ', fp);
+        for (int i = 0; i < (LOG2D_H * LOG2D_W / 8); i++)
+            fprintf(fp, "%02X", e->dark[i / (LOG2D_W / 8)][i % (LOG2D_W / 8)]);
+        fputc('\n', fp);
+    }
+    fclose(fp);
+}
+
 static void
 t2r_write_states(t2r_t *t2r)
 {
@@ -3190,6 +3287,17 @@ t2r_command(t2r_t *t2r)
             break;
         case OPC_BITBLT:
             t2r_bitblt(t2r);
+            if (t2r->log2d) {
+                t2r_draw_t d;
+                int        dir = t2r->de[DE_XY3] & 3;
+                int        w   = t2r->de[DE_XY2] >> 16;
+                int        h   = t2r->de[DE_XY2] & 0xffff;
+
+                t2r_draw_setup(t2r, &d);
+                if (t2r_log2d_hit(t2r, t2r_dest(&d, REG_X(t2r->de[DE_XY1]) - ((dir & 2) ? (w - 1) : 0),
+                                                REG_Y(t2r->de[DE_XY1]) - ((dir & 1) ? (h - 1) : 0)), w, h, d.dptch))
+                    t2r_log2d_add(t2r, OPC_BITBLT, 0, 0);
+            }
             break;
         case OPC_LINE:
         case OPC_ELINE:
@@ -3199,6 +3307,13 @@ t2r_command(t2r_t *t2r)
         case OPC_RXFER:
         case OPC_WXFER:
             t2r_xfer_start(t2r, opc);
+            if (t2r->log2d) {
+                t2r_draw_t d;
+
+                t2r_draw_setup(t2r, &d);
+                if (t2r_log2d_hit(t2r, t2r_dest(&d, REG_X(t2r->de[DE_XY1]), REG_Y(t2r->de[DE_XY1])), t2r->de[DE_XY2] >> 16, t2r->de[DE_XY2] & 0xffff, d.dptch))
+                    t2r_log2d_add(t2r, opc, 0, 0);
+            }
             if (t2r->xfer)
                 return;
             break;
@@ -4145,6 +4260,8 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
                     t2r_vram_wpix(t2r, addr, (t2r_vram_r32(t2r, addr) & ~mask) | (data & mask), 4);
                 } else
                     t2r_vram_wpix(t2r, addr, val, bytes);
+                if (t2r->log2d && t2r_log2d_hit(t2r, addr, 1, 1, t2r->svga.rowoffset))
+                    t2r_log2d_add(t2r, 0x100 + bytes, addr, val);
                 cycles -= video_timing_get(&t2r->svga.timing)->write_l;
                 break;
             }
@@ -4776,6 +4893,8 @@ t2r_init(const device_t *info)
     t2r->timing = !!device_get_config_int("timing");
     t2r->chipblend = device_get_config_int("chipblend");
     t2r->log3d  = device_get_config_int("log3d");
+    if (device_get_config_int("log2d"))
+        t2r->log2d = (t2r_log2d_t *) calloc(LOG2D_MAX, sizeof(t2r_log2d_t));
     if (t2r->log3d) {
         t2r->states   = (t2r_state_t *) calloc(MAX_STATES, sizeof(t2r_state_t));
         t2r->textures = (t2r_texlog_t *) calloc(MAX_TEXTURES, sizeof(t2r_texlog_t));
@@ -4833,6 +4952,8 @@ t2r_close(void *priv)
     ddc_close(t2r->ddc);
     i2c_gpio_close(t2r->i2c);
     t2r_write_states(t2r);
+    t2r_log2d_write(t2r);
+    free(t2r->log2d);
     free(t2r->states);
     free(t2r->textures);
     svga_close(&t2r->svga);
@@ -4904,6 +5025,17 @@ static const device_config_t t2r_config[] = {
     {
         .name           = "log3d",
         .description    = "Log 3D drawing modes and textures",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "log2d",
+        .description    = "Log the corner of the desktop with the clock",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
