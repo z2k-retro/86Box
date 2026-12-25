@@ -4581,7 +4581,7 @@ static const device_config_t t2r_config[] = {
     {
         /* See t2r_blend_chip(). On, because this is about the real card. */
         .name           = "chipblend",
-        .description    = "Authentic chip faults (dark or missing scenery, damaged textures)",
+        .description    = "Authentic rendering (as on the real card)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 1,
