@@ -28,10 +28,11 @@
  *          and text display lists are all additions for the later chip and
  *          must not work here.
  *
- *          The 3D engine follows that text and has not been compared with a
- *          real board yet.
+ *          Behaviour that the manual leaves open, or gets wrong for this
+ *          chip, was measured on a real 8 MB PCI board (chip revision 1)
+ *          by comparing its frame buffer with this code's, pixel by pixel.
  *
- *          Measured on a real 8 MB PCI board (chip revision 1):
+ *          Measured, 2D and general:
  *            - power-on register values, PCI configuration, SSWTCH
  *              reading back in both halves;
  *            - register blocks are off until CONFIG1 enables them;
@@ -48,7 +49,21 @@
  *            - colour keys 4-7 draw when source != key, dest != key,
  *              source == key and dest == key;
  *            - XY4 (Y zoom) had no effect on a plain copy;
- *            - FLOW.CLP is set after any clipped command.
+ *            - FLOW.CLP is set after any clipped command;
+ *            - line patterns are only taken over by a command with PRST.
+ *
+ *          Measured, 3D:
+ *            - blending at 16 bpp uses colours as factors without scaling
+ *              them to 8 bits, which is why real boards lose scenery that
+ *              is drawn with multiplied light maps;
+ *            - fog, modulation, decal, alpha, dithering and depth;
+ *            - texel positions, filter weights, the choice of maps and the
+ *              precision of the perspective division;
+ *            - the time triangles take.
+ *
+ *          Known differences: smoothly shaded colours are one step off in
+ *          places, and the last line of a triangle can have a different
+ *          pixel.
  *
  * Authors: Z2k Retro and contributors.
  *
@@ -2796,7 +2811,9 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
             return (t2r->de[DE_PCTRL] & 0xffff) | (t2r->lpat_len << 16) | (t2r->lpat_max << 21) | (t2r->lpat_pos << 24) | ((uint32_t) t2r->lpat_scale << 29);
         case DE_FLOW:
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
-            return (t2r->xfer ? 0x09 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
+            /* Bit 3 stays clear during a host transfer (measured), although
+               the manual makes it the signal that data can be taken. */
+            return (t2r->xfer ? 0x01 : (t2r_busy(t2r) ? 0x1b : 0x00)) | (t2r->clipped ? 0x04 : 0x00);
         case DE_BUSY:
             /* Not ready for a new command, because one waits already. */
             busy = t2r->timing && (tsc < t2r->list_start);
