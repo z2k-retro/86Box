@@ -231,17 +231,29 @@
 #define T2R_TIME_LIST    0.245
 #define T2R_TIME_LIST_R  0.095
 
-/* Copies through a stipple in video memory stop early on the real card if a row
-   has 256 bits or more: 1024 bits into the stipple, or 1920 if a whole number of
-   rows is 1024 bits long. The last 16 bytes that would be drawn are missing.
-   Fits all 63 cases tried. Rows up to 128 bits are right; those in between have
-   not been tried and are left alone. Returns how much of a row is drawn. */
+/* Copies through a stipple in video memory stop early on the real card. It gets
+   1024 bits into the stipple, or 1920 if a whole number of rows is 1024 bits
+   long, less the bits by which the source starts inside 16 bytes. The last 16
+   bytes that would be drawn are missing. Rows of 64 and 128 bits are complete.
+   Found with 622 copies on a card, which all agree. A source that starts below
+   row 0 was complete, too, and rows under 96 bits have not been tried.
+   Returns how many bits of the stipple are used, or 0 for all. */
 static int
-t2r_stipple_width(int row, int srow, int w, int x, int bytes)
+t2r_stipple_limit(int srow, int sx, int sy, int bytes)
 {
-    int left = ((1024 % srow) ? 1024 : 1920) - (row * srow);
-    int ppw  = 16 / bytes;
-    int off  = x & (ppw - 1);
+    int shift = (sx * bytes * 8) & 127;
+
+    if (sy || (srow < 96) || (srow == 128))
+        return 0;
+    return (((1024 % srow) || shift) ? 1024 : 1920) - shift;
+}
+
+/* And how much of a row is drawn then. */
+static int
+t2r_stipple_width(int left, int srow, int w, int x, int bytes)
+{
+    int ppw = 16 / bytes;
+    int off = x & (ppw - 1);
 
     if (left >= srow)
         return w;
@@ -904,8 +916,8 @@ t2r_bitblt(t2r_t *t2r)
         goto done;
     }
 
-    if (t2r->chipblend && (d.cmd & CMD_STPLE) && !apat && !BUF_SEN(d.buf) && (srow >= 256) && (srow <= 1024))
-        limit = 1;
+    if (t2r->chipblend && (d.cmd & CMD_STPLE) && !apat && !BUF_SEN(d.buf))
+        limit = t2r_stipple_limit(srow, sx, sy, d.bytes);
 
     for (int j = 0; j < h; j++) {
         int      y     = dy + (j * ys);
@@ -913,7 +925,7 @@ t2r_bitblt(t2r_t *t2r)
         uint32_t saddr = d.sorg + ((sy + d.sy_org + (j * ys)) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes) - adj;
 
         if (limit) {
-            int part = t2r_stipple_width(j, srow, w, dx, d.bytes);
+            int part = t2r_stipple_width(limit - (j * srow), srow, w, dx, d.bytes);
 
             if (part < w) {
                 h    = j;
@@ -3746,8 +3758,11 @@ t2r_yuv_write(t2r_t *t2r, int win, uint32_t addr, uint32_t val)
         t2r_vram_wpix(t2r, addr + (i * bytes), t2r_yuv_pixel((val >> (8 + (i * 16))) & 0xff, u, v, depth), bytes);
 }
 
-/* Needs a whole dword. A card converts smaller writes at once, together with
-   whatever the other bytes of the bus hold; collecting them is kinder. */
+/* Needs a whole dword. A card converts smaller writes at once, and takes what
+   the PC has left on the bus for the missing bytes. On a modern PC that is
+   the line of memory which the processor fetched last, at the same place in
+   the line. That belongs to the PC and not to the card, and a program that is
+   copying a picture often has the right bytes there, so collect them. */
 static void
 t2r_yuv_collect(t2r_t *t2r, int win, uint32_t addr, uint32_t data, uint32_t mask)
 {
