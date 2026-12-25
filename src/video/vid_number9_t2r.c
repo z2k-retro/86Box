@@ -873,6 +873,8 @@ t2r_bitblt(t2r_t *t2r)
     int        full  = w; /* a stipple may end early: h full rows, and part of one */
     int        last  = 0;
     int        limit = 0;
+    int        first = 0;
+    uint32_t   row[CACHE_SIZE]; /* source pixels read ahead */
 
     t2r_draw_setup(t2r, &d);
 
@@ -922,6 +924,7 @@ t2r_bitblt(t2r_t *t2r)
         limit = t2r_stipple_limit(srow, sx, sy, d.bytes);
 
     for (int j = 0; j < h; j++) {
+        int      ahead = 0;
         int      y     = dy + (j * ys);
         uint32_t daddr = t2r_dest(&d, dx, y) - adj;
         uint32_t saddr = d.sorg + ((sy + d.sy_org + (j * ys)) * (int) d.sptch) + ((sx + d.sx_org) * d.bytes) - adj;
@@ -956,8 +959,23 @@ t2r_bitblt(t2r_t *t2r)
                 src = d.fore;
             else if (apat)
                 src = t2r_apat_pixel(t2r, &d, apat, x, y);
-            else
-                src = t2r_vram_rpix(t2r, saddr + (i * xs * d.bytes), d.bytes);
+            else {
+                /* The chip fills its cache of 128 bytes from the source before
+                   it writes. The Windows driver relies on that: to move part of
+                   a row to the right over itself, as when a new icon pushes the
+                   clock aside, it copies strips of up to 100 bytes from left to
+                   right. (From the driver's code, not measured on a card.) */
+                if (i == ahead) {
+                    uint32_t in = (saddr + (i * xs * d.bytes)) & 15;
+                    int      n  = (int) (128 - ((xs > 0) ? in : (15 - in))) / d.bytes;
+
+                    for (int k = 0; (k < n) && ((i + k) < w); k++)
+                        row[k] = t2r_vram_rpix(t2r, saddr + ((i + k) * xs * d.bytes), d.bytes);
+                    first = i;
+                    ahead = i + n;
+                }
+                src = row[i - first];
+            }
 
             /* CSTOP only saves the chip time here: the Windows driver sets it
                for text, and relies on glyphs that start outside the clip
