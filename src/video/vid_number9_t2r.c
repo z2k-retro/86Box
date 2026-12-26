@@ -45,7 +45,8 @@
  *            - the rows of a packed stipple follow each other, padded to
  *              32 bits, whatever DE_SPTCH says; the bits run from bit 0 up
  *              and start at XY0 taken in pixels of the destination size;
- *            - plain copies ignore SSIZE;
+ *            - plain copies ignore SSIZE, vertex colours follow it (taken
+ *              from the Windows NT driver, not measured);
  *            - LINE steps on an exact tie only when drawing to the right;
  *            - colour keys 4-7 draw when source != key, dest != key,
  *              source == key and dest == key;
@@ -2156,9 +2157,15 @@ t2r_reg_float(uint32_t reg)
 static void
 t2r_load_vertex(const t2r_t *t2r, const t2r_tri_t *t, t2r_vert_t *p, int cp)
 {
-    uint32_t r[8];
-    double   us = 1.0;
-    double   vs = 1.0;
+    /* Vertex colours count in the steps of the source pixel size (BUF_CTRL
+       27:26). The Windows 98 driver always says 32 bpp there and gives 0 to
+       255; the Windows NT driver says 565 at 16 bpp and gives 1 to 30, for
+       green 1 to 62. Taken from the drivers, not measured. */
+    static const uint8_t widen[4][4] = { { 0, 0, 0, 0 }, { 3, 3, 3, 3 }, { 0, 0, 0, 0 }, { 3, 3, 2, 3 } };
+    const uint8_t       *up          = widen[(t->d.buf >> 26) & 3];
+    uint32_t             r[8];
+    double               us = 1.0;
+    double               vs = 1.0;
 
     /* CP0-4 are the XY registers. */
     for (int i = 0; i < 8; i++)
@@ -2171,7 +2178,7 @@ t2r_load_vertex(const t2r_t *t2r, const t2r_tri_t *t, t2r_vert_t *p, int cp)
     p->v[VZ] = t2r_reg_float(r[2]);
     p->v[VW] = t2r_reg_float(r[3]);
     for (int i = 0; i < 4; i++) {
-        p->v[VA + i] = (r[4] >> (24 - (i << 3))) & 0xff;
+        p->v[VA + i] = ((r[4] >> (24 - (i << 3))) & 0xff) << up[i];
         p->v[VF + i] = (r[5] >> (24 - (i << 3))) & 0xff;
     }
     if (t->tex & TEX_UVS) {
