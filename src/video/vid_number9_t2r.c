@@ -842,13 +842,14 @@ t2r_stipple(const t2r_t *t2r, const t2r_draw_t *d, uint32_t bit)
     return (val >> (bit & 7)) & 1;
 }
 
-/* Bit number in a screen locked 8x8 or 32x32 stipple, whose rows are packed
-   like those of any other stipple. */
+/* Bit number in a screen locked 8x8 or 32x32 stipple. The rows of an 8x8 one
+   are always single bytes: the Windows NT driver loads just eight bytes and
+   asks for 32-bit padding, the Windows 95 driver for 8-bit padding. */
 static __inline uint32_t
 t2r_apat_bit(const t2r_draw_t *d, int apat, int x, int y)
 {
     int m    = (apat == 1) ? 7 : 31;
-    int srow = ((apat == 1) && (d->cmd & CMD_STPLE_8)) ? 8 : 32;
+    int srow = (apat == 1) ? 8 : 32;
 
     return ((y & m) * srow) + (x & m);
 }
