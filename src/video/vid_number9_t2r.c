@@ -14,11 +14,12 @@
  *          core, the native CRT controller, the 2D drawing engine (BITBLT,
  *          LINE, ELINE, PLINE, host transfers), blending, the 3D engine
  *          (LINE_3D, TRIAN_3D, texture palettes), the display list processor
- *          (register and XY formats) and interrupts.
+ *          (register and XY formats), the YUV conversion of the memory
+ *          windows and interrupts.
  *          The 2D data cache and the layout of patterns follow the Windows 95
  *          driver, version 1.061.142.
- *          Not implemented yet: bus master DMA, YUV conversion in the
- *          memory windows.
+ *          Not implemented: bus master DMA, for which no use was found in
+ *          that driver, and the 8 KB texture cache.
  *
  *          Register layout: "I-128 Series 3 Technical Reference Manual"
  *          (Number Nine, 1997). The surviving copy is a draft of the Ticket
@@ -50,7 +51,11 @@
  *              source == key and dest == key;
  *            - XY4 (Y zoom) had no effect on a plain copy;
  *            - FLOW.CLP is set after any clipped command;
- *            - line patterns are only taken over by a command with PRST.
+ *            - line patterns are only taken over by a command with PRST;
+ *            - packed stipples in video memory stop after 1024 or 1920
+ *              bits;
+ *            - the YUV conversion, with its tables and rounding;
+ *            - the time 2D commands and display list entries take.
  *
  *          Measured, 3D:
  *            - blending at 16 bpp uses colours as factors without scaling
