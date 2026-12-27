@@ -75,7 +75,14 @@
  *
  *          Copyright 2026 Z2k Retro.
  */
+/* Diagnosis for test builds: two more options, which write files into the
+   folder of the virtual machine. The version for 86Box itself is this file
+   without what depends on T2R_DIAG (unifdef -UT2R_DIAG). */
+#define T2R_DIAG
+
+#ifdef T2R_DIAG
 #include <inttypes.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -92,7 +99,9 @@
 #include <86box/io.h>
 #include <86box/mem.h>
 #include <86box/pci.h>
+#ifdef T2R_DIAG
 #include <86box/path.h>
+#endif
 #include <86box/plat.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/thread.h>
@@ -402,12 +411,13 @@ typedef struct t2r_t {
 
     /* Timing: a real board needs a while for what is drawn here at once. */
     int           timing;
-    int           slow_path;  /* for comparisons */
     double        work;       /* us taken by the commands since the last look */
     uint64_t      busy_until; /* end of everything started so far */
     uint64_t      list_start; /* when the last display list gets its turn */
 
     int           chipblend; /* 16 bpp blending with the chip's faults */
+#ifdef T2R_DIAG
+    int           slow_path; /* for comparisons */
     int           log3d;
     struct t2r_frame_t *frames; /* what happened in each of the last frames */
     struct t2r_frame_t *frame;  /* the one going on, or NULL without the log */
@@ -422,6 +432,7 @@ typedef struct t2r_t {
     uint32_t            tex_order; /* textured triangles so far */
     struct t2r_texlog_t *textures;
     uint32_t            polls[3][2]; /* FLOW, BUSY, DL_ADR read idle and busy */
+#endif
 
     struct t2r_pool_t  *pool;      /* drawing threads */
     int                 spin;      /* status reads in a row that found it busy */
@@ -493,6 +504,7 @@ t2r_vram_rpix(const t2r_t *t2r, uint32_t addr, int bytes)
     return ret;
 }
 
+#ifdef T2R_DIAG
 /* The log of frames: who changed video memory, and where, between one vertical
    blank and the next. For finding out why something moves in jerks. */
 #define FRAMES_MAX 16384
@@ -523,6 +535,7 @@ typedef struct t2r_frame_t {
 } t2r_frame_t;
 
 static const uint8_t t2r_frame_regs[12] = { DE_CMD, DE_BUF_CTRL, DE_SORG, DE_DORG, DE_SPTCH, DE_DPTCH, DE_XY0, DE_XY1, DE_XY2, DE_ACNTRL, DE_ALPHA, DE_FORE };
+#endif
 
 static __inline void
 t2r_vram_wpix(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
@@ -2425,6 +2438,7 @@ t2r_cp_z(const t2r_t *t2r, int n)
     return ((int64_t) (((uint64_t) hi << 52) | ((uint64_t) lo << 20))) >> 20;
 }
 
+#ifdef T2R_DIAG
 /* Optional log of the drawing modes programs use, one line per mode. */
 #define MAX_STATES 512
 
@@ -2749,6 +2763,7 @@ t2r_write_states(t2r_t *t2r)
     fclose(fp);
     t2r_write_textures(t2r);
 }
+#endif
 
 /* Everything needed to draw a triangle, so that it can be done later and by
    another thread. */
@@ -3073,8 +3088,12 @@ t2r_pool_add(t2r_t *t2r, const t2r_job_t *job, int xmin, int xmax)
     uint32_t         ccfg[3];
     uint32_t         zcfg[3] = { t->zorg, t->zptch, t->zbytes };
 
-    if (!pool || !job->fast || t2r->log3d)
+    if (!pool || !job->fast)
         return 0;
+#ifdef T2R_DIAG
+    if (t2r->log3d)
+        return 0;
+#endif
 
     ccfg[0] = t2r_dest(&t->d, 0, 0);
     ccfg[1] = t2r_dest(&t->d, 0, 1) - ccfg[0];
@@ -3229,7 +3248,11 @@ t2r_trian(t2r_t *t2r)
     }
 
     t2r_colour_setup(t, p);
-    job.fast = t2r_span_ok(t) && !t->narrow && !t2r->slow_path;
+    job.fast = t2r_span_ok(t) && !t->narrow;
+#ifdef T2R_DIAG
+    if (t2r->slow_path)
+        job.fast = 0;
+#endif
 
     area = ((p[1].x - p[0].x) * (p[2].y - p[0].y)) - ((p[2].x - p[0].x) * (p[1].y - p[0].y));
     if (area == 0.0)
@@ -3329,13 +3352,17 @@ t2r_trian(t2r_t *t2r)
         double pix = tm ? (T2R_TIME_PIXEL_T + (((t->d.bytes == 4) && (t->acn & 0x400)) ? T2R_TIME_BLEND32 : 0.0)) : T2R_TIME_PIXEL;
 
         t2r->work += T2R_TIME_TRI + (rows * row) + (pixels * pix);
+#ifdef T2R_DIAG
         if (t2r->frame)
             t2r->frame->tri_n++;
+#endif
     }
+#ifdef T2R_DIAG
     if (t2r->log3d) {
         t2r_log_state(t2r, t, p, pixels);
         t2r_log_texture(t2r, t, p, pixels);
     }
+#endif
 }
 
 static void
@@ -3435,6 +3462,7 @@ t2r_command(t2r_t *t2r)
 {
     int opc = OPC(t2r->de[DE_CMD]);
 
+#ifdef T2R_DIAG
     if (t2r->frame && (opc != OPC_LINE_3D) && (opc != OPC_TRIAN_3D)) {
         t2r_frame_t *f = t2r->frame;
 
@@ -3443,13 +3471,16 @@ t2r_command(t2r_t *t2r)
                 f->op[f->op_n][i] = t2r->de[t2r_frame_regs[i]];
         f->op_n++;
     }
+#endif
     t2r->clipped = 0;
     t2r->xfer    = 0;
     if ((opc != OPC_NOOP) && (opc != OPC_INV_TEX) && (opc != OPC_LINE_3D) && (opc != OPC_TRIAN_3D))
         t2r_sync(t2r);
 
+#ifdef T2R_DIAG
     if (t2r->log2d && (opc != OPC_NOOP))
         t2r_log2d_add(t2r, ((opc == OPC_TRIAN_3D) || (opc == OPC_LINE_3D)) ? LOG2D_TRI : opc, 0);
+#endif
 
     switch (opc) {
         case OPC_NOOP:
@@ -3493,8 +3524,10 @@ t2r_command_3d(t2r_t *t2r)
     int opc = OPC(t2r->de[DE_CMD]);
 
     t2r->clipped = 0;
+#ifdef T2R_DIAG
     if (t2r->log2d)
         t2r_log2d_add(t2r, LOG2D_TRI, 0);
+#endif
     if (opc == OPC_TRIAN_3D)
         t2r_trian(t2r);
     else if (opc == OPC_LINE_3D) {
@@ -3566,7 +3599,9 @@ t2r_dl_run(t2r_t *t2r, uint32_t ctrl)
     if (t2r->dl_running)
         return;
     t2r->dl_running = 1;
+#ifdef T2R_DIAG
     t2r->tex_cur    = -1; /* memory may have changed since the last list */
+#endif
 
     for (int n = 0; (t2r->dl_cur != end) && (n < (VRAM_SIZE >> 4)); n++) {
         uint32_t iw[4];
@@ -3635,9 +3670,11 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_PCTRL:
             return (t2r->de[DE_PCTRL] & 0xffff) | (t2r->lpat_len << 16) | (t2r->lpat_max << 21) | (t2r->lpat_pos << 24) | ((uint32_t) t2r->lpat_scale << 29);
         case DE_FLOW:
+#ifdef T2R_DIAG
             if (t2r->frame)
                 t2r->frame->rd_flow++;
             t2r->polls[0][t2r->xfer || t2r_busy(t2r)]++;
+#endif
             t2r_spin(t2r, !t2r->xfer && t2r_busy(t2r), t2r->busy_until);
             /* Bit 3 stays clear during a host transfer (measured), although
                the manual makes it the signal that data can be taken. */
@@ -3645,9 +3682,11 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_BUSY:
             /* Not ready for a new command, because one waits already. */
             busy = t2r->timing && (tsc < t2r->list_start);
+#ifdef T2R_DIAG
             if (t2r->frame)
                 t2r->frame->rd_busy++;
             t2r->polls[1][busy]++;
+#endif
             t2r_spin(t2r, busy, t2r->list_start);
             return busy;
         case DE_CMD_3D:
@@ -3669,9 +3708,11 @@ t2r_de_read(t2r_t *t2r, uint32_t addr)
         case DE_DL_ADR:
             /* Bit 30: one list runs and another waits. */
             busy = t2r->timing && (tsc < t2r->list_start);
+#ifdef T2R_DIAG
             if (t2r->frame)
                 t2r->frame->rd_dl++;
             t2r->polls[2][busy]++;
+#endif
             t2r_spin(t2r, busy, t2r->list_start);
             return (t2r->de[DE_DL_ADR] & ~0x40000000) | (busy ? 0x40000000 : 0);
         case DE_DL_CNTRL:
@@ -3768,10 +3809,12 @@ t2r_de_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
                 t2r->dl_cur = t2r->de[DE_DL_ADR] & 0x01fffff0;
             break;
         case DE_DL_CNTRL:
+#ifdef T2R_DIAG
             if (t2r->log2d) {
                 t2r_log2d_add(t2r, LOG2D_ADR, t2r->dl_cur);
                 t2r_log2d_add(t2r, LOG2D_CNTRL, t2r->de[DE_DL_CNTRL]);
             }
+#endif
             if ((mask & 0xff000000) && !(t2r->de[DE_DL_CNTRL] & 0x80000000))
                 t2r_dl_run(t2r, t2r->de[DE_DL_CNTRL]);
             break;
@@ -3791,8 +3834,10 @@ t2r_dac_read(t2r_t *t2r, int rs)
 static void
 t2r_dac_write(t2r_t *t2r, int rs, uint8_t val)
 {
+#ifdef T2R_DIAG
     if (t2r->frame)
         t2r->frame->dac_n++;
+#endif
     ibm_rgb528_ramdac_out(0x03c6 + ((rs + 2) & 3), !!(rs & 4), val, t2r->svga.ramdac, &t2r->svga);
 }
 
@@ -3824,8 +3869,10 @@ t2r_global_read(t2r_t *t2r, uint32_t addr)
     ret = t2r->global[reg];
     switch (reg) {
         case G_DB_ADR:
+#ifdef T2R_DIAG
             if (t2r->frame)
                 t2r->frame->rd_adr++;
+#endif
             ret &= 0x01ffffff;
             if (t2r->db_pending)
                 ret |= 0x80000000;
@@ -3833,8 +3880,10 @@ t2r_global_read(t2r_t *t2r, uint32_t addr)
                 ret |= 0x20000000;
             break;
         case G_CRT_LCNT:
+#ifdef T2R_DIAG
             if (t2r->frame)
                 t2r->frame->rd_line++;
+#endif
             /* Counts from 1, the first line being the start of blank. */
             if (!t2r_native_on(t2r))
                 return 0;
@@ -3871,11 +3920,13 @@ t2r_global_write(t2r_t *t2r, uint32_t addr, uint32_t val, uint32_t mask)
 
     t2r->global[reg] = (old & ~mask) | (val & mask);
     if (reg == G_DB_ADR) {
+#ifdef T2R_DIAG
         if (t2r->frame) {
             if (t2r->frame->adr_n < 4)
                 t2r->frame->adr[t2r->frame->adr_n] = t2r->global[reg];
             t2r->frame->adr_n++;
         }
+#endif
         if (t2r_native_on(t2r))
             t2r->db_pending = 1;
         else
@@ -4361,8 +4412,10 @@ t2r_mem_read(t2r_t *t2r, uint32_t addr, int bytes)
 
                 if ((t2r->mw[win][MW_CTRL] >> 4) & 3)
                     break; /* virtual buffer, which this board does not have, or off */
+#ifdef T2R_DIAG
                 if (t2r->frame)
                     t2r->frame->rd_n++;
+#endif
                 addr = t2r_mw_offset(t2r, win, addr);
                 t2r_sync_page(t2r, addr, 0);
                 if (hdf)
@@ -4421,6 +4474,7 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
 
                 if ((t2r->mw[win][MW_CTRL] >> 24) & 3)
                     break;
+#ifdef T2R_DIAG
                 if (t2r->frame) {
                     t2r_frame_t *f = t2r->frame;
                     uint32_t     a = t2r_mw_offset(t2r, win, addr);
@@ -4433,6 +4487,7 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
                     if (t2r->mw[win][MW_CTRL] & 0x00100000)
                         f->yuv_n++;
                 }
+#endif
                 /* At 8 bpp nothing is converted (measured). */
                 if ((t2r->mw[win][MW_CTRL] & 0x00100000) && (t2r->mw[win][MW_CTRL] & 0x0c000000)) {
                     t2r_yuv_collect(t2r, win, addr, data, mask);
@@ -4448,14 +4503,18 @@ t2r_mem_write(t2r_t *t2r, uint32_t addr, uint32_t val, int bytes)
                     t2r_vram_wpix(t2r, addr, (t2r_vram_r32(t2r, addr) & ~mask) | (data & mask), 4);
                 } else
                     t2r_vram_wpix(t2r, addr, val, bytes);
+#ifdef T2R_DIAG
                 if (t2r->log2d)
                     t2r_log2d_add(t2r, LOG2D_CPU, addr);
+#endif
                 cycles -= video_timing_get(&t2r->svga.timing)->write_l;
                 break;
             }
         case SEL_XY:
+#ifdef T2R_DIAG
             if (t2r->log2d)
                 t2r_log2d_add(t2r, LOG2D_XY, addr);
+#endif
             if (t2r->xfer == OPC_WXFER) {
                 if (bytes == 4) {
                     t2r_xfer_write(t2r, val);
@@ -4805,8 +4864,10 @@ t2r_recalctimings(svga_t *svga)
         return;
 
     if (t2r_native(t2r)) {
+#ifdef T2R_DIAG
         if (t2r->frame)
             t2r->frame->mode_n++;
+#endif
         t2r_native_timings(t2r);
         return;
     }
@@ -4832,8 +4893,10 @@ t2r_vblank_start(svga_t *svga)
         svga->fullchange    = svga->monitor->mon_changeframecount;
     }
 
+#ifdef T2R_DIAG
     if (t2r->frame)
         t2r_frame_next(t2r);
+#endif
 
     if (!t2r_native_on(t2r))
         return;
@@ -5087,6 +5150,7 @@ t2r_init(const device_t *info)
 
     t2r->timing = !!device_get_config_int("timing");
     t2r->chipblend = device_get_config_int("chipblend");
+#ifdef T2R_DIAG
     t2r->log3d  = device_get_config_int("log3d");
     if (device_get_config_int("log2d")) {
         t2r->log2d  = (t2r_log2d_t *) calloc(LOG2D_MAX, sizeof(t2r_log2d_t));
@@ -5097,6 +5161,7 @@ t2r_init(const device_t *info)
         t2r->textures = (t2r_texlog_t *) calloc(MAX_TEXTURES, sizeof(t2r_texlog_t));
         t2r->tex_cur  = -1;
     }
+#endif
     t2r_make_luts();
 
     rom_init(&t2r->bios_rom, ROM_REVOLUTION3D, 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
@@ -5148,6 +5213,7 @@ t2r_close(void *priv)
     t2r_pool_close(t2r);
     ddc_close(t2r->ddc);
     i2c_gpio_close(t2r->i2c);
+#ifdef T2R_DIAG
     t2r_write_states(t2r);
     t2r_log2d_write(t2r);
     t2r_frames_write(t2r);
@@ -5155,6 +5221,7 @@ t2r_close(void *priv)
     free(t2r->log2d);
     free(t2r->states);
     free(t2r->textures);
+#endif
     svga_close(&t2r->svga);
     free(t2r);
 }
@@ -5221,6 +5288,7 @@ static const device_config_t t2r_config[] = {
         },
         .bios           = { { 0 } }
     },
+#ifdef T2R_DIAG
     {
         .name           = "log3d",
         .description    = "Log 3D drawing modes and textures",
@@ -5243,6 +5311,7 @@ static const device_config_t t2r_config[] = {
         .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
+#endif
     { .name = "", .description = "", .type = CONFIG_END }
 };
 // clang-format on
